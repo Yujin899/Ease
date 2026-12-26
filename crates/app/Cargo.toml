@@ -14,3 +14,6 @@ ease-core.workspace = true
 ease-platform.workspace = true
 ease-shapes.workspace = true
 windows.workspace = true
+
+[build-dependencies]
+winresource = "0.1"
