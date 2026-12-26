@@ -97,6 +97,12 @@ impl Color {
         format!("#{:02x}{:02x}{:02x}", q(self.r), q(self.g), q(self.b))
     }
 
+    /// Win32 `COLORREF` (`0x00BBGGRR`) for `DWMWA_BORDER_COLOR`.
+    pub fn colorref(self) -> u32 {
+        let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+        q(self.r) | (q(self.g) << 8) | (q(self.b) << 16)
+    }
+
     pub fn parse(s: &str) -> Option<Color> {
         let h = s.trim().trim_start_matches('#');
         (h.len() == 6).then(|| u32::from_str_radix(h, 16).ok()).flatten().map(rgb)
@@ -167,6 +173,7 @@ mod tests {
     fn hex_round_trip() {
         let c = Color::parse("#4a9eff").unwrap();
         assert_eq!(c.hex(), "#4a9eff");
+        assert_eq!(c.colorref(), 0x00ff_9e4a);
         assert!(Color::parse("nope").is_none());
         assert!(Color::parse("#123").is_none());
     }

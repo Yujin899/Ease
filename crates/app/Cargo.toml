@@ -1,0 +1,16 @@
+[package]
+name = "ease"
+description = "Smooth-compatible native window border and padding companion for Windows 11"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ease"
+path = "src/main.rs"
+
+[dependencies]
+ease-core.workspace = true
+ease-platform.workspace = true
+ease-shapes.workspace = true
+windows.workspace = true

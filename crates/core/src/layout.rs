@@ -94,14 +94,19 @@ pub fn detect_snap(visible: IRect, work_area: IRect, maximized: bool, tolerance:
 }
 
 /// Compute the target visible frame rectangle inside `work_area` for `zone`,
-/// applying `outer_pad` on monitor/work-area edges and splitting `inner_gap` across shared edges.
-pub fn target_visible_rect(zone: SnapZone, work_area: IRect, outer_pad: i32, inner_gap: i32) -> IRect {
-    let outer = outer_pad.max(0);
+/// applying per-side outer padding `(left, top, right, bottom)` and splitting `inner_gap` across shared edges.
+pub fn target_visible_rect_edges(
+    zone: SnapZone,
+    work_area: IRect,
+    outer: (i32, i32, i32, i32),
+    inner_gap: i32,
+) -> IRect {
+    let (ol, ot, or, ob) = (outer.0.max(0), outer.1.max(0), outer.2.max(0), outer.3.max(0));
     let inner = inner_gap.max(0);
     let gap_a = inner / 2;
     let gap_b = inner - gap_a;
 
-    let inner_area = work_area.inset(outer, outer);
+    let inner_area = work_area.inset_edges(ol, ot, or, ob);
     let mid_x = inner_area.left + inner_area.width() / 2;
     let mid_y = inner_area.top + inner_area.height() / 2;
 
@@ -116,6 +121,12 @@ pub fn target_visible_rect(zone: SnapZone, work_area: IRect, outer_pad: i32, inn
     }
 }
 
+/// Compute the target visible frame rectangle inside `work_area` for `zone`,
+/// applying uniform `outer_pad` on outer edges and splitting `inner_gap` across shared edges.
+pub fn target_visible_rect(zone: SnapZone, work_area: IRect, outer_pad: i32, inner_gap: i32) -> IRect {
+    target_visible_rect_edges(zone, work_area, (outer_pad, outer_pad, outer_pad, outer_pad), inner_gap)
+}
+
 /// Expand a desired visible frame outward by the window's invisible DWM frame edges.
 pub fn apply_frame_edges(visible: IRect, edges: Edges) -> IRect {
     visible.expand_edges(edges.left, edges.top, edges.right, edges.bottom)
@@ -124,6 +135,24 @@ pub fn apply_frame_edges(visible: IRect, edges: Edges) -> IRect {
 /// Check whether `current_visible` differs from `target_visible` by more than `tolerance` on any edge.
 pub fn needs_move(current_visible: IRect, target_visible: IRect, tolerance: i32) -> bool {
     !approx_eq(current_visible, target_visible, tolerance)
+}
+
+/// Returns `true` when `visible` already covers at least 90% of `work_area` in both dimensions
+/// (so we never save a full/soft-maximized rect as the un-maximize restore target).
+pub fn is_nearly_full(visible: IRect, work_area: IRect) -> bool {
+    !work_area.is_empty()
+        && visible.width() * 10 >= work_area.width() * 9
+        && visible.height() * 10 >= work_area.height() * 9
+}
+
+/// Centered floating rectangle (72% width x 76% height of `work_area`) used when un-maximizing
+/// a window that had no smaller saved floating rect.
+pub fn fallback_restore_rect(work_area: IRect) -> IRect {
+    let w = ((work_area.width() as f32) * 0.72).round() as i32;
+    let h = ((work_area.height() as f32) * 0.76).round() as i32;
+    let x = work_area.left + (work_area.width() - w) / 2;
+    let y = work_area.top + (work_area.height() - h) / 2;
+    IRect::from_xywh(x, y, w.max(320), h.max(240))
 }
 
 /// High-level planner returning `(zone, target_visible, target_window_rect)` when a window
@@ -154,9 +183,15 @@ pub fn plan_window_rect(
         _ => {}
     }
 
-    let outer = scale_px(config.outer_padding, dpi);
+    let (pl, pt, pr, pb) = config.resolved_outer_padding();
+    let outer = (
+        scale_px(pl, dpi),
+        scale_px(pt, dpi),
+        scale_px(pr, dpi),
+        scale_px(pb, dpi),
+    );
     let inner = scale_px(config.snap_gap, dpi);
-    let target_vis = target_visible_rect(zone, work_area, outer, inner);
+    let target_vis = target_visible_rect_edges(zone, work_area, outer, inner);
     if target_vis.is_empty() {
         return None;
     }
@@ -247,5 +282,26 @@ mod tests {
             plan_window_rect(irect(0, 44, 960, 1080), WORK, Edges::default(), false, 96, &cfg),
             None
         );
+    }
+
+    #[test]
+    fn per_side_padding_overrides_apply() {
+        let cfg = Config {
+            outer_padding: 10,
+            padding_top: Some(22),
+            padding_left: Some(6),
+            ..Default::default()
+        };
+        let (_, vis, _) = plan_window_rect(WORK, WORK, Edges::default(), true, 96, &cfg).unwrap();
+        assert_eq!(vis, irect(6, 66, 1910, 1070));
+    }
+
+    #[test]
+    fn fallback_restore_rect_is_centered_inside_work_area() {
+        let r = fallback_restore_rect(WORK);
+        assert!(r.left > WORK.left && r.right < WORK.right);
+        assert!(r.top > WORK.top && r.bottom < WORK.bottom);
+        assert!(!is_nearly_full(r, WORK));
+        assert!(is_nearly_full(irect(10, 54, 1910, 1070), WORK));
     }
 }

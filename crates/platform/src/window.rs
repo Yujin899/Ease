@@ -1,0 +1,381 @@
+//! Window inspection, DWM corner/border styling, and DPI-exact soft moves.
+
+use crate::monitor::{self, MonitorInfo};
+use ease_core::{Edges, WindowInfo};
+use ease_shapes::{irect, IRect};
+use windows::core::{w, BOOL, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, LPARAM, RECT};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_DEFAULT,
+    DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT,
+    DWMWCP_ROUND,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, FindWindowExW, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowPlacement,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, SetWindowPlacement,
+    SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER,
+    SW_RESTORE, SW_SHOWNORMAL, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CAPTION, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_MAXIMIZE, WS_POPUP, WS_THICKFRAME,
+};
+
+pub fn hwnd(h: isize) -> windows::Win32::Foundation::HWND {
+    windows::Win32::Foundation::HWND(h as _)
+}
+
+pub fn id(h: windows::Win32::Foundation::HWND) -> isize {
+    h.0 as isize
+}
+
+pub fn exists(h: isize) -> bool {
+    h != 0 && unsafe { IsWindow(Some(hwnd(h))).as_bool() }
+}
+
+pub fn foreground() -> isize {
+    unsafe { id(GetForegroundWindow()) }
+}
+
+pub fn is_d3d_fullscreen() -> bool {
+    unsafe { SHQueryUserNotificationState().is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN) }
+}
+
+fn from_rect(r: RECT) -> IRect {
+    irect(r.left, r.top, r.right, r.bottom)
+}
+
+fn class_name(h: windows::Win32::Foundation::HWND) -> String {
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetClassNameW(h, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+fn cloaked(h: windows::Win32::Foundation::HWND) -> bool {
+    let mut v = 0u32;
+    unsafe {
+        let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut v as *mut _ as _, size_of::<u32>() as u32);
+    }
+    v != 0
+}
+
+fn process_path(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(p);
+        ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+/// Enumerate all visible top-level HWNDs from front to back.
+pub fn enum_top_level() -> Vec<isize> {
+    unsafe extern "system" fn collect(h: windows::Win32::Foundation::HWND, data: LPARAM) -> BOOL {
+        if unsafe { IsWindowVisible(h).as_bool() } {
+            let out = unsafe { &mut *(data.0 as *mut Vec<isize>) };
+            out.push(id(h));
+        }
+        true.into()
+    }
+    let mut out = Vec::with_capacity(128);
+    unsafe {
+        let _ = EnumWindows(Some(collect), LPARAM(&mut out as *mut _ as isize));
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
+pub struct Inspected {
+    pub hwnd: isize,
+    pub info: WindowInfo,
+    pub visible_rect: IRect,
+    pub edges: Edges,
+    pub monitor: MonitorInfo,
+}
+
+fn measure_rects(w: windows::Win32::Foundation::HWND) -> Option<(IRect, IRect)> {
+    let mut raw = RECT::default();
+    unsafe { GetWindowRect(w, &mut raw) }.ok()?;
+    let window_rect = from_rect(raw);
+
+    let mut ext = raw;
+    let visible_rect = if unsafe {
+        DwmGetWindowAttribute(
+            w,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut ext as *mut _ as _,
+            size_of::<RECT>() as u32,
+        )
+    }
+    .is_ok()
+    {
+        from_rect(ext)
+    } else {
+        window_rect
+    };
+    Some((window_rect, visible_rect))
+}
+
+/// Read all properties required for filtering and padding decisions.
+pub fn inspect(h: isize) -> Option<Inspected> {
+    if !exists(h) {
+        return None;
+    }
+    let w = hwnd(h);
+    let monitor = monitor::for_window(h)?;
+    let (window_rect, visible_rect) = measure_rects(w)?;
+
+    let edges = Edges::from_rects(window_rect, visible_rect);
+    let class = class_name(w);
+
+    let style = WINDOW_STYLE(unsafe { GetWindowLongW(w, GWL_STYLE) } as u32);
+    let ex = WINDOW_EX_STYLE(unsafe { GetWindowLongW(w, GWL_EXSTYLE) } as u32);
+    let visible = unsafe { IsWindowVisible(w).as_bool() };
+    let minimized = unsafe { IsIconic(w).as_bool() };
+    let zoomed = unsafe { IsZoomed(w).as_bool() };
+    let has_owner = unsafe { GetWindow(w, GW_OWNER).is_ok_and(|o| !o.is_invalid()) };
+
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(w, Some(&mut pid)) };
+    // Store apps host a child CoreWindow inside ApplicationFrameWindow.
+    if class == "ApplicationFrameWindow" {
+        if let Ok(child) = unsafe { FindWindowExW(Some(w), None, w!("Windows.UI.Core.CoreWindow"), None) } {
+            unsafe { GetWindowThreadProcessId(child, Some(&mut pid)) };
+        }
+    }
+    let exe_name = process_path(pid).unwrap_or_default();
+
+    let info = WindowInfo {
+        exe_name,
+        class_name: class,
+        visible,
+        cloaked: cloaked(w),
+        minimized,
+        maximized: zoomed || style.contains(WS_MAXIMIZE),
+        has_thickframe: style.contains(WS_THICKFRAME),
+        has_caption: style.contains(WS_CAPTION),
+        is_popup: style.contains(WS_POPUP),
+        is_toolwindow: ex.contains(WS_EX_TOOLWINDOW),
+        is_noactivate: ex.contains(WS_EX_NOACTIVATE),
+        is_click_through: ex.contains(WS_EX_TRANSPARENT | WS_EX_LAYERED),
+        is_appwindow: ex.contains(WS_EX_APPWINDOW),
+        has_owner,
+        window_rect,
+        monitor_rect: monitor.monitor_rect,
+    };
+
+    Some(Inspected {
+        hwnd: h,
+        info,
+        visible_rect,
+        edges,
+        monitor,
+    })
+}
+
+/// Apply native Windows 11 rounded corners and an optional DWM border COLORREF (`0x00BBGGRR`).
+/// Returns `false` if Windows rejects the call (e.g. elevated window).
+pub fn apply_dwm_style(h: isize, border_colorref: Option<u32>) -> bool {
+    let w = hwnd(h);
+    let corner = DWMWCP_ROUND.0 as u32;
+    let ok = unsafe {
+        DwmSetWindowAttribute(
+            w,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as _,
+            size_of::<u32>() as u32,
+        )
+    }
+    .is_ok();
+    if !ok {
+        return false;
+    }
+    if let Some(color) = border_colorref {
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                w,
+                DWMWA_BORDER_COLOR,
+                &color as *const _ as _,
+                size_of::<u32>() as u32,
+            )
+        };
+    }
+    true
+}
+
+/// Restore DWM corner preference and border color to Windows defaults.
+pub fn restore_dwm_style(h: isize) {
+    if !exists(h) {
+        return;
+    }
+    let w = hwnd(h);
+    let corner = DWMWCP_DEFAULT.0 as u32;
+    let border = DWMWA_COLOR_DEFAULT;
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            w,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as _,
+            size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            w,
+            DWMWA_BORDER_COLOR,
+            &border as *const _ as _,
+            size_of::<u32>() as u32,
+        );
+    }
+}
+
+struct TransitionGuard(windows::Win32::Foundation::HWND);
+
+impl TransitionGuard {
+    fn disable(w: windows::Win32::Foundation::HWND) -> Self {
+        let on: u32 = 1;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                w,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                &on as *const _ as _,
+                size_of::<u32>() as u32,
+            );
+        }
+        Self(w)
+    }
+}
+
+impl Drop for TransitionGuard {
+    fn drop(&mut self) {
+        let off: u32 = 0;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                self.0,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                &off as *const _ as _,
+                size_of::<u32>() as u32,
+            );
+        }
+    }
+}
+
+/// Restore a maximized window to `restore_vis` while keeping Windows 11's native 144Hz GPU
+/// DWM shrink transition enabled (no `TransitionGuard`, no interrupting `SetWindowPos`).
+pub fn restore_animated(h: isize, restore_vis: IRect, restored_edges: Edges) -> bool {
+    if !exists(h) {
+        return false;
+    }
+    let w = hwnd(h);
+    unsafe {
+        let mut wp = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if GetWindowPlacement(w, &mut wp).is_err() {
+            return false;
+        }
+        let target_win = ease_core::apply_frame_edges(restore_vis, restored_edges);
+        let (off_x, off_y) = monitor::for_window(h)
+            .map(|m| (m.work_area.left - m.monitor_rect.left, m.work_area.top - m.monitor_rect.top))
+            .unwrap_or((0, 0));
+        wp.showCmd = SW_SHOWNORMAL.0 as u32;
+        wp.rcNormalPosition = RECT {
+            left: target_win.left - off_x,
+            top: target_win.top - off_y,
+            right: target_win.right - off_x,
+            bottom: target_win.bottom - off_y,
+        };
+        SetWindowPlacement(w, &wp).is_ok()
+    }
+}
+
+/// Move a window so its *visible* frame lands exactly on `target_vis` in screen coordinates.
+/// If `was_maximized`, disables DWM transition animations briefly and clears `WS_MAXIMIZE` directly
+/// into the target rect via `SetWindowPlacement` (avoiding the shrink-flash stutter), then re-measures
+/// its true restored invisible frame edges and applies one bounded corrective delta pass.
+pub fn soft_move(h: isize, target_vis: IRect, was_maximized: bool) -> bool {
+    if !exists(h) {
+        return false;
+    }
+    let w = hwnd(h);
+    unsafe {
+        let _guard = was_maximized.then(|| TransitionGuard::disable(w));
+        if was_maximized {
+            let mut wp = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            let placed = if GetWindowPlacement(w, &mut wp).is_ok() {
+                let (off_x, off_y) = monitor::for_window(h)
+                    .map(|m| (m.work_area.left - m.monitor_rect.left, m.work_area.top - m.monitor_rect.top))
+                    .unwrap_or((0, 0));
+                wp.showCmd = SW_SHOWNORMAL.0 as u32;
+                wp.rcNormalPosition = RECT {
+                    left: target_vis.left - off_x,
+                    top: target_vis.top - off_y,
+                    right: target_vis.right - off_x,
+                    bottom: target_vis.bottom - off_y,
+                };
+                SetWindowPlacement(w, &wp).is_ok()
+            } else {
+                false
+            };
+            if !placed {
+                let _ = ShowWindow(w, SW_RESTORE);
+            }
+        }
+        let Some((cur_win, cur_vis)) = measure_rects(w) else {
+            return false;
+        };
+        let true_edges = Edges::from_rects(cur_win, cur_vis);
+        let target_win = ease_core::apply_frame_edges(target_vis, true_edges);
+
+        if SetWindowPos(
+            w,
+            None,
+            target_win.left,
+            target_win.top,
+            target_win.width(),
+            target_win.height(),
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )
+        .is_err()
+        {
+            return false;
+        }
+
+        // One corrective delta pass for Electron/Chromium apps that alter frame insets post-move.
+        if let Some((post_win, post_vis)) = measure_rects(w) {
+            let dl = target_vis.left - post_vis.left;
+            let dt = target_vis.top - post_vis.top;
+            let dr = target_vis.right - post_vis.right;
+            let db = target_vis.bottom - post_vis.bottom;
+            let any_diff = dl != 0 || dt != 0 || dr != 0 || db != 0;
+            let bounded = dl.abs() <= 40 && dt.abs() <= 40 && dr.abs() <= 40 && db.abs() <= 40;
+            if any_diff && bounded {
+                let corrected = irect(
+                    post_win.left + dl,
+                    post_win.top + dt,
+                    post_win.right + dr,
+                    post_win.bottom + db,
+                );
+                let _ = SetWindowPos(
+                    w,
+                    None,
+                    corrected.left,
+                    corrected.top,
+                    corrected.width(),
+                    corrected.height(),
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+
+        true
+    }
+}

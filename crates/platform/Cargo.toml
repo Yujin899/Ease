@@ -1,0 +1,11 @@
+[package]
+name = "ease-platform"
+description = "Safe Win32/DWM platform layer for Ease"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ease-core.workspace = true
+ease-shapes.workspace = true
+windows.workspace = true

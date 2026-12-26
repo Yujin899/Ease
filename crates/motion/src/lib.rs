@@ -192,19 +192,19 @@ impl Motion {
         }
     }
 
-    /// Focus border moving from one window to another.
-    pub fn border_move(&self) -> Option<Spring> {
-        self.spring(22.0, 0.84)
+    /// Native DWM border focus-arrival light pulse duration.
+    pub fn focus_pulse(&self) -> Duration {
+        self.time(220.0)
     }
 
-    /// Focus border adapting to a window resize or snap.
-    pub fn border_resize(&self) -> Option<Spring> {
-        self.spring(20.0, 0.88)
+    /// Native DWM border unfocus dim duration.
+    pub fn unfocus_dim(&self) -> Duration {
+        self.time(180.0)
     }
 
-    /// Focus border opacity fade when focus changes or hides.
-    pub fn border_fade(&self) -> Duration {
-        self.time(120.0)
+    /// Gentle position-only upward spring settle for newly opened floating windows.
+    pub fn open_rise(&self) -> Option<Spring> {
+        self.spring(18.0, 0.92)
     }
 }
 
@@ -252,12 +252,12 @@ mod tests {
             reduced: true,
             ..Default::default()
         };
-        assert!(m.border_move().is_none());
-        assert!(m.border_resize().is_none());
-        assert!(m.border_fade().is_zero());
+        assert!(m.focus_pulse().is_zero());
+        assert!(m.unfocus_dim().is_zero());
+        assert!(m.open_rise().is_none());
         let now = Instant::now();
         let mut a = Animated::new(0.0);
-        a.go(now, 42.0, m.border_move());
+        a.go(now, 42.0, m.open_rise());
         assert_eq!(a.value(now), 42.0);
         assert!(a.settled(now));
     }
@@ -268,7 +268,6 @@ mod tests {
             style: Style::Calm,
             ..Default::default()
         };
-        assert_eq!(m.border_move().unwrap().overshoot(), 0.0);
-        assert_eq!(m.border_resize().unwrap().overshoot(), 0.0);
+        assert_eq!(m.open_rise().unwrap().overshoot(), 0.0);
     }
 }
