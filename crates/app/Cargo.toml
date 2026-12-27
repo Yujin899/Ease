@@ -13,6 +13,8 @@ path = "src/main.rs"
 ease-core.workspace = true
 ease-platform.workspace = true
 ease-shapes.workspace = true
+ease-ui.workspace = true
+serde_json.workspace = true
 windows.workspace = true
 
 [build-dependencies]

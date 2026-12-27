@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Ease daemon: Smooth-compatible native DWM rounded borders and DPI-aware window padding.
 
+mod update;
+
 use ease_core::{
     classify, detect_snap, fallback_restore_rect, is_nearly_full, needs_move, plan_window_rect, scale_px,
     target_visible_rect_edges, Config, Decision, Edges, SnapZone,
@@ -9,15 +11,18 @@ use ease_platform::config_watch;
 use ease_platform::events::{self, WinEvent};
 use ease_platform::monitor;
 use ease_platform::startup;
+use ease_platform::tray::TrayIcon;
 use ease_platform::wallpaper;
 use ease_platform::window;
 use ease_shapes::{Color, IRect};
+use ease_ui::{HostBridge, UpdateInfo};
 use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -29,22 +34,35 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW, KillTimer,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, TranslateMessage, MSG, SPI_SETDESKWALLPAPER,
-    SPI_SETWORKAREA, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_SETTINGCHANGE, WM_TIMER,
-    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetTimer, TranslateMessage, MSG,
+    SPI_SETDESKWALLPAPER, SPI_SETWORKAREA, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const CLASS_NAME: PCWSTR = w!("EaseMessageWindow");
 const WAKE_MSG: u32 = WM_APP + 1;
 const RELOAD_MSG: u32 = WM_APP + 2;
+const OPEN_SETTINGS_MSG: u32 = WM_APP + 3;
+const TOGGLE_PAUSE_MSG: u32 = WM_APP + 4;
+const OPEN_UPDATE_MSG: u32 = WM_APP + 5;
+const CHECK_UPDATE_MSG: u32 = WM_APP + 6;
+const INSTALL_UPDATE_MSG: u32 = WM_APP + 7;
+const TRAY_MSG: u32 = WM_APP + 10;
 const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
 const SWEEP_TIMER_ID: usize = 1;
+const UPDATE_INIT_TIMER_ID: usize = 2;
+const UPDATE_POLL_TIMER_ID: usize = 3;
 const SWEEP_DEBOUNCE_MS: u32 = 120;
+const UPDATE_INIT_DELAY_MS: u32 = 30_000;
+const UPDATE_POLL_INTERVAL_MS: u32 = 6 * 60 * 60 * 1000;
 const MOVE_COOLDOWN: Duration = Duration::from_millis(150);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const HELP: &str = "ease [option]
-  (nothing)       start the background companion daemon
+  (nothing)       start Ease, or open Settings if already running
+  --settings      open the liquid-glass Settings window
+  --update        check GitHub Releases and open the Update & Changelog window
   --install       install to %LOCALAPPDATA%\\Programs\\Ease, enable startup, and launch
   --uninstall     stop Ease, disable startup, remove installed copy, restore DWM defaults
   --startup       enable launching this executable with Windows
@@ -58,6 +76,7 @@ const HELP: &str = "ease [option]
   --help, -h      show this help";
 
 static MSG_HWND: AtomicIsize = AtomicIsize::new(0);
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
 fn config_path() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
@@ -103,6 +122,10 @@ struct Engine {
     config: Config,
     verbose: bool,
     msg_hwnd: HWND,
+    tray: TrayIcon,
+    bridge: HostBridge,
+    paused: Arc<AtomicBool>,
+    update_info: Arc<Mutex<UpdateInfo>>,
     wallpaper_accent: Option<Color>,
     system_accent: Option<Color>,
     active_border: u32,
@@ -127,10 +150,27 @@ impl Engine {
         system_accent: Option<Color>,
     ) -> Self {
         let (active_border, inactive_border) = config.dwm_border_colorrefs(wallpaper_accent, system_accent);
+        let tray = TrayIcon::new(msg_hwnd, TRAY_MSG, "Ease");
+        let bridge = HostBridge {
+            daemon_hwnd: window::id(msg_hwnd),
+            reload_msg: RELOAD_MSG,
+            toggle_pause_msg: TOGGLE_PAUSE_MSG,
+            open_settings_msg: OPEN_SETTINGS_MSG,
+            open_update_msg: OPEN_UPDATE_MSG,
+            check_update_msg: CHECK_UPDATE_MSG,
+            install_update_msg: INSTALL_UPDATE_MSG,
+            quit_msg: WM_CLOSE,
+            config_path: config_path(),
+            version: concat!("v", env!("CARGO_PKG_VERSION")),
+        };
         Self {
             config,
             verbose,
             msg_hwnd,
+            tray,
+            bridge,
+            paused: Arc::new(AtomicBool::new(false)),
+            update_info: Arc::new(Mutex::new(UpdateInfo::default())),
             wallpaper_accent,
             system_accent,
             active_border,
@@ -145,6 +185,76 @@ impl Engine {
             pre_max_rect: HashMap::new(),
             restored_edges: HashMap::new(),
         }
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    fn open_settings(&self, close_if_open: bool) {
+        ease_ui::menu::close_if_open();
+        ease_ui::settings::toggle(
+            self.bridge.clone(),
+            self.paused.clone(),
+            self.update_info.clone(),
+            close_if_open,
+        );
+    }
+
+    fn show_tray_menu(&self) {
+        ease_ui::menu::show(
+            self.bridge.clone(),
+            self.paused.clone(),
+            self.update_info.clone(),
+        );
+    }
+
+    fn open_update_window(&self) {
+        ease_ui::menu::close_if_open();
+        ease_ui::update::open(self.bridge.clone(), self.update_info.clone());
+    }
+
+    fn check_updates(&self, auto_popup: bool) {
+        update::check_async(
+            window::id(self.msg_hwnd),
+            OPEN_UPDATE_MSG,
+            self.update_info.clone(),
+            auto_popup,
+            self.verbose,
+        );
+    }
+
+    fn install_update(&self) {
+        update::install_async(
+            window::id(self.msg_hwnd),
+            WM_CLOSE,
+            self.update_info.clone(),
+            self.verbose,
+        );
+    }
+
+    fn toggle_pause(&mut self) {
+        let now_paused = !self.is_paused();
+        self.paused.store(now_paused, Ordering::Relaxed);
+        if now_paused {
+            self.restore_all();
+            self.tray.set_tip("Ease (Paused)");
+            if self.verbose {
+                println!("[ease] paused");
+            }
+        } else {
+            self.tray.set_tip("Ease");
+            self.sweep_all();
+            if self.verbose {
+                println!("[ease] resumed");
+            }
+        }
+        ease_ui::settings::notify_refresh();
+    }
+
+    fn readd_tray(&mut self) {
+        let tip = if self.is_paused() { "Ease (Paused)" } else { "Ease" };
+        self.tray.add(tip);
     }
 
     fn schedule_sweep(&self) {
@@ -187,7 +297,7 @@ impl Engine {
     }
 
     fn process_window(&mut self, h: isize) {
-        if h == 0 || !window::exists(h) || self.elevated_skip.contains(&h) || window::is_d3d_fullscreen() {
+        if self.is_paused() || h == 0 || !window::exists(h) || self.elevated_skip.contains(&h) || window::is_d3d_fullscreen() {
             return;
         }
         let Some(insp) = window::inspect(h) else {
@@ -343,6 +453,9 @@ impl Engine {
     }
 
     fn sync_active_border(&mut self) {
+        if self.is_paused() {
+            return;
+        }
         let fg = window::foreground();
         let next = if fg != 0 && !window::is_d3d_fullscreen() {
             window::inspect(fg)
@@ -387,7 +500,7 @@ impl Engine {
     /// Re-pad windows that are still sitting in a zone Ease placed them in (e.g. after a
     /// `config.toml` padding/gap change or a display / Smooth work-area change).
     fn relayout_tracked(&mut self) {
-        if window::is_d3d_fullscreen() {
+        if self.is_paused() || window::is_d3d_fullscreen() {
             return;
         }
         let tracked: Vec<(isize, SnapZone, IRect)> = self
@@ -468,6 +581,9 @@ impl Engine {
     }
 
     fn sweep_all(&mut self) {
+        if self.is_paused() {
+            return;
+        }
         self.active_hwnd = window::foreground();
         for h in window::enum_top_level() {
             self.process_window(h);
@@ -496,6 +612,7 @@ impl Engine {
                 let _ = window::apply_dwm_style(h, Some(self.border_for(h)));
             }
         }
+        ease_ui::settings::notify_refresh();
     }
 
     fn restore_all(&mut self) {
@@ -589,10 +706,87 @@ unsafe extern "system" fn wnd_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
             });
             LRESULT(0)
         }
+        OPEN_SETTINGS_MSG => {
+            ENGINE.with_borrow(|e| {
+                if let Some(e) = e {
+                    e.open_settings(false);
+                }
+            });
+            LRESULT(0)
+        }
+        TOGGLE_PAUSE_MSG => {
+            ENGINE.with_borrow_mut(|e| {
+                if let Some(e) = e {
+                    e.toggle_pause();
+                }
+            });
+            LRESULT(0)
+        }
+        OPEN_UPDATE_MSG => {
+            ENGINE.with_borrow(|e| {
+                if let Some(e) = e {
+                    e.open_update_window();
+                }
+            });
+            LRESULT(0)
+        }
+        CHECK_UPDATE_MSG => {
+            ENGINE.with_borrow(|e| {
+                if let Some(e) = e {
+                    e.check_updates(false);
+                }
+            });
+            LRESULT(0)
+        }
+        INSTALL_UPDATE_MSG => {
+            ENGINE.with_borrow(|e| {
+                if let Some(e) = e {
+                    e.install_update();
+                }
+            });
+            LRESULT(0)
+        }
+        TRAY_MSG => {
+            let ev = (l.0 & 0xffff) as u32;
+            if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                ENGINE.with_borrow(|e| {
+                    if let Some(e) = e {
+                        e.open_settings(true);
+                    }
+                });
+            } else if ev == WM_RBUTTONUP {
+                ENGINE.with_borrow(|e| {
+                    if let Some(e) = e {
+                        e.show_tray_menu();
+                    }
+                });
+            }
+            LRESULT(0)
+        }
         WM_TIMER if w.0 == SWEEP_TIMER_ID => {
             ENGINE.with_borrow_mut(|e| {
                 if let Some(e) = e {
                     e.on_sweep_timer();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_TIMER if w.0 == UPDATE_INIT_TIMER_ID => {
+            unsafe {
+                let _ = KillTimer(Some(h), UPDATE_INIT_TIMER_ID);
+                let _ = SetTimer(Some(h), UPDATE_POLL_TIMER_ID, UPDATE_POLL_INTERVAL_MS, None);
+            }
+            ENGINE.with_borrow(|e| {
+                if let Some(e) = e {
+                    e.check_updates(true);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_TIMER if w.0 == UPDATE_POLL_TIMER_ID => {
+            ENGINE.with_borrow(|e| {
+                if let Some(e) = e {
+                    e.check_updates(true);
                 }
             });
             LRESULT(0)
@@ -646,12 +840,24 @@ unsafe extern "system" fn wnd_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
             LRESULT(0)
         }
         WM_DESTROY => {
+            ease_ui::menu::close_if_open();
+            ease_ui::settings::close_if_open();
+            ease_ui::update::close_if_open();
             ENGINE.with_borrow_mut(|e| {
                 if let Some(e) = e {
+                    e.tray.remove();
                     e.restore_all();
                 }
             });
             unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        _ if msg != 0 && msg == TASKBAR_CREATED_MSG.load(Ordering::Relaxed) => {
+            ENGINE.with_borrow_mut(|e| {
+                if let Some(e) = e {
+                    e.readd_tray();
+                }
+            });
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(h, msg, w, l) },
@@ -856,10 +1062,35 @@ fn main() {
         return;
     }
 
-    if find_existing().is_some() {
-        eprintln!("[ease] already running (use `ease --quit` to stop)");
+    if args.first().is_some_and(|a| a == "--handover") {
+        let old_pid = args.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        let ver = args.get(2).map_or("", |s| s.as_str());
+        update::run_handover(old_pid, ver, CLASS_NAME);
         return;
     }
+
+    let open_settings_on_start = args.iter().any(|a| a == "--settings");
+    let open_update_on_start = args.iter().any(|a| a == "--update");
+
+    if let Some(existing) = find_existing() {
+        unsafe {
+            if open_update_on_start {
+                let _ = PostMessageW(Some(existing), CHECK_UPDATE_MSG, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(existing), OPEN_UPDATE_MSG, WPARAM(0), LPARAM(0));
+            } else {
+                // Running `ease.exe` or `ease.exe --settings` while already running opens Settings.
+                let _ = PostMessageW(Some(existing), OPEN_SETTINGS_MSG, WPARAM(0), LPARAM(0));
+            }
+        }
+        return;
+    }
+
+    update::clean_leftovers();
+
+    TASKBAR_CREATED_MSG.store(
+        unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
+        Ordering::Relaxed,
+    );
 
     let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
 
@@ -892,6 +1123,15 @@ fn main() {
 
     let mut engine = Engine::new(config, verbose, msg_hwnd, accent, sys_accent);
     engine.sweep_all();
+    if open_update_on_start {
+        engine.check_updates(false);
+        engine.open_update_window();
+    } else if open_settings_on_start {
+        engine.open_settings(false);
+    }
+    unsafe {
+        let _ = SetTimer(Some(msg_hwnd), UPDATE_INIT_TIMER_ID, UPDATE_INIT_DELAY_MS, None);
+    }
     ENGINE.set(Some(engine));
 
     let (tx, rx) = mpsc::channel();

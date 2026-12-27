@@ -165,6 +165,96 @@ pub fn readable(mut out: Color) -> Color {
     out
 }
 
+/// Liquid-glass colour palette derived from the active accent (adapted from Smooth, MIT/Apache-2.0).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Palette {
+    pub dark: bool,
+    pub text: Color,
+    pub dim: Color,
+    pub faint: Color,
+    pub card: Color,
+    pub track: Color,
+    pub well: Color,
+    pub raised: Color,
+    pub glow: Color,
+    pub line: Color,
+    pub accent: Color,
+    pub on_accent: Color,
+    pub tint: (Color, Color),
+    pub solid: Color,
+    pub rim: Color,
+    pub good: Color,
+    pub warn: Color,
+    pub bad: Color,
+}
+
+impl Palette {
+    pub fn new(dark: bool, accent: Color, strength: f32) -> Self {
+        let (h, _, _) = accent.hsl();
+        let strength = strength.clamp(0.3, 0.95);
+        let on_accent = if accent.contrast(rgb(0x101014)) >= accent.contrast(Color::WHITE) {
+            rgb(0x101014)
+        } else {
+            Color::WHITE
+        };
+        if dark {
+            let base = Color::from_hsl(h, 0.16, 0.075);
+            let deep = Color::from_hsl(h, 0.20, 0.055);
+            Self {
+                dark,
+                text: rgb(0xf6f6f8),
+                dim: Color::WHITE.alpha(0.66),
+                faint: Color::WHITE.alpha(0.42),
+                card: Color::WHITE.alpha(0.065),
+                track: Color::WHITE.alpha(0.12),
+                well: Color::WHITE.alpha(0.065),
+                raised: Color::WHITE.alpha(0.17),
+                glow: Color::WHITE.alpha(0.065),
+                line: Color::WHITE.alpha(0.09),
+                accent,
+                on_accent,
+                tint: (base.alpha(strength), deep.alpha((strength + 0.08).min(0.97))),
+                solid: Color::from_hsl(h, 0.10, 0.09),
+                rim: Color::WHITE.alpha(0.18),
+                good: rgb(0x4ade80),
+                warn: rgb(0xfbbf24),
+                bad: rgb(0xf87171),
+            }
+        } else {
+            let strength = 1.0 - (1.0 - strength) * 0.62;
+            let base = Color::from_hsl(h, 0.30, 0.97);
+            let mut accent = accent;
+            while accent.contrast(Color::WHITE) < 4.5 {
+                accent = accent.mix(Color::BLACK, 0.06);
+            }
+            Self {
+                dark,
+                text: rgb(0x16161a),
+                dim: Color::BLACK.alpha(0.62),
+                faint: Color::BLACK.alpha(0.44),
+                card: Color::WHITE.alpha(0.46),
+                track: Color::BLACK.alpha(0.08),
+                well: Color::BLACK.alpha(0.055),
+                raised: Color::WHITE.alpha(0.88),
+                glow: Color::BLACK.alpha(0.045),
+                line: Color::BLACK.alpha(0.08),
+                accent,
+                on_accent: Color::WHITE,
+                tint: (
+                    base.alpha(strength),
+                    base.mix(Color::from_hsl(h, 0.35, 0.9), 0.6)
+                        .alpha((strength + 0.06).min(0.97)),
+                ),
+                solid: Color::from_hsl(h, 0.16, 0.95),
+                rim: Color::WHITE.alpha(0.70),
+                good: rgb(0x16a34a),
+                warn: rgb(0xb45309),
+                bad: rgb(0xdc2626),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

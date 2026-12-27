@@ -2,5 +2,5 @@
 pub mod color;
 pub mod geom;
 
-pub use color::{rgb, Color};
+pub use color::{rgb, Color, Palette};
 pub use geom::{irect, rect, IRect, Rect};

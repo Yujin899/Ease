@@ -49,6 +49,48 @@ impl Rect {
     pub fn scale(&self, k: f32) -> Rect {
         rect(self.x * k, self.y * k, self.w * k, self.h * k)
     }
+
+    pub fn cut_left(&mut self, amount: f32) -> Rect {
+        let a = amount.min(self.w).max(0.0);
+        let out = rect(self.x, self.y, a, self.h);
+        self.x += a;
+        self.w -= a;
+        out
+    }
+
+    pub fn cut_right(&mut self, amount: f32) -> Rect {
+        let a = amount.min(self.w).max(0.0);
+        self.w -= a;
+        rect(self.x + self.w, self.y, a, self.h)
+    }
+
+    pub fn cut_top(&mut self, amount: f32) -> Rect {
+        let a = amount.min(self.h).max(0.0);
+        let out = rect(self.x, self.y, self.w, a);
+        self.y += a;
+        self.h -= a;
+        out
+    }
+
+    pub fn cut_bottom(&mut self, amount: f32) -> Rect {
+        let a = amount.min(self.h).max(0.0);
+        self.h -= a;
+        rect(self.x, self.y + self.h, self.w, a)
+    }
+
+    pub fn center(&self, w: f32, h: f32) -> Rect {
+        rect(self.x + (self.w - w) / 2.0, self.y + (self.h - h) / 2.0, w, h)
+    }
+
+    pub fn columns(&self, n: usize, gap: f32) -> Vec<Rect> {
+        if n == 0 {
+            return Vec::new();
+        }
+        let w = ((self.w - gap * (n - 1) as f32) / n as f32).max(0.0);
+        (0..n)
+            .map(|i| rect(self.x + i as f32 * (w + gap), self.y, w, self.h))
+            .collect()
+    }
 }
 
 /// Integer pixel rectangle matching Win32 `RECT` coordinates (`right`/`bottom` exclusive).

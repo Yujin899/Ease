@@ -16,11 +16,11 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowPlacement,
-    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowArranged, IsWindowVisible, IsZoomed,
-    SetWindowPlacement, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, GW_OWNER, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WINDOWPLACEMENT, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WS_MAXIMIZE, WS_POPUP, WS_THICKFRAME,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowArranged, IsWindowVisible,
+    IsZoomed, SetWindowPlacement, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, GW_OWNER,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WINDOWPLACEMENT,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_MAXIMIZE, WS_POPUP, WS_THICKFRAME,
 };
 
 pub fn hwnd(h: isize) -> windows::Win32::Foundation::HWND {
@@ -55,6 +55,47 @@ fn class_name(h: windows::Win32::Foundation::HWND) -> String {
     let mut buf = [0u16; 128];
     let n = unsafe { GetClassNameW(h, &mut buf) };
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+fn window_title(h: windows::Win32::Foundation::HWND) -> String {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetWindowTextW(h, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// List deduplicated `(exe_basename, friendly_title)` for open top-level apps (for Exclusions UI).
+pub fn list_running_apps() -> Vec<(String, String)> {
+    use std::collections::HashSet;
+    let empty_cfg = ease_core::Config::default();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for h in enum_top_level() {
+        let Some(insp) = inspect(h) else { continue };
+        if ease_core::classify(&insp.info, &empty_cfg) != ease_core::Decision::Manage {
+            continue;
+        }
+        let exe = std::path::Path::new(&insp.info.exe_name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        if exe.is_empty() {
+            continue;
+        }
+        let key = exe.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        let title = window_title(hwnd(h));
+        let label = if title.is_empty() {
+            exe.trim_end_matches(".exe").to_string()
+        } else {
+            title
+        };
+        out.push((exe, label));
+    }
+    out.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+    out
 }
 
 fn cloaked(h: windows::Win32::Foundation::HWND) -> bool {

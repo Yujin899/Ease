@@ -3,5 +3,7 @@ pub mod config_watch;
 pub mod events;
 pub mod monitor;
 pub mod startup;
+pub mod tray;
 pub mod wallpaper;
+pub mod web;
 pub mod window;

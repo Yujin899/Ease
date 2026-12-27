@@ -115,3 +115,22 @@ pub fn system_accent_color() -> Option<Color> {
         a: 1.0,
     })
 }
+
+/// Returns `true` when Windows is configured for Dark mode (`AppsUseLightTheme == 0`).
+pub fn system_uses_dark_theme() -> bool {
+    let mut val = 0u32;
+    let mut len = size_of::<u32>() as u32;
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut val as *mut _ as _),
+            Some(&mut len),
+        )
+    }
+    .is_ok();
+    !ok || val == 0
+}

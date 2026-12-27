@@ -17,6 +17,15 @@ pub enum BorderStyle {
     Custom,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiTheme {
+    #[default]
+    Auto,
+    Dark,
+    Light,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -36,6 +45,8 @@ pub struct Config {
     pub inactive_border_color: String,
     pub soft_maximize: bool,
     pub pad_snapped: bool,
+    /// Theme for the Ease Settings glass window.
+    pub ui_theme: UiTheme,
     /// Executable basenames to ignore (case-insensitive, e.g. `"vlc.exe"`).
     pub exclude_exes: Vec<String>,
     /// Window class names to ignore (exact match).
@@ -56,6 +67,7 @@ impl Default for Config {
             inactive_border_color: "#2c2c30".to_string(),
             soft_maximize: true,
             pad_snapped: true,
+            ui_theme: UiTheme::Auto,
             exclude_exes: Vec::new(),
             exclude_classes: Vec::new(),
         }
