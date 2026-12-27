@@ -4,7 +4,7 @@ pub mod config;
 pub mod filter;
 pub mod layout;
 
-pub use config::{BorderStyle, Config, MotionSpeedConfig, MotionStyleConfig};
+pub use config::{BorderStyle, Config};
 pub use filter::{classify, is_fullscreen_window, Decision, IgnoreReason, WindowInfo};
 pub use layout::{
     apply_frame_edges, detect_snap, fallback_restore_rect, is_nearly_full, needs_move, plan_window_rect, scale_px,

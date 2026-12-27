@@ -16,10 +16,11 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowPlacement,
-    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, SetWindowPlacement,
-    SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER,
-    SW_RESTORE, SW_SHOWNORMAL, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CAPTION, WS_EX_APPWINDOW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_MAXIMIZE, WS_POPUP, WS_THICKFRAME,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowArranged, IsWindowVisible, IsZoomed,
+    SetWindowPlacement, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, GW_OWNER, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WINDOWPLACEMENT, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WS_MAXIMIZE, WS_POPUP, WS_THICKFRAME,
 };
 
 pub fn hwnd(h: isize) -> windows::Win32::Foundation::HWND {
@@ -32,6 +33,10 @@ pub fn id(h: windows::Win32::Foundation::HWND) -> isize {
 
 pub fn exists(h: isize) -> bool {
     h != 0 && unsafe { IsWindow(Some(hwnd(h))).as_bool() }
+}
+
+pub fn is_arranged(h: isize) -> bool {
+    h != 0 && unsafe { IsWindowArranged(hwnd(h)).as_bool() }
 }
 
 pub fn foreground() -> isize {
@@ -94,6 +99,7 @@ pub fn enum_top_level() -> Vec<isize> {
 pub struct Inspected {
     pub hwnd: isize,
     pub info: WindowInfo,
+    pub arranged: bool,
     pub visible_rect: IRect,
     pub edges: Edges,
     pub monitor: MonitorInfo,
@@ -139,6 +145,7 @@ pub fn inspect(h: isize) -> Option<Inspected> {
     let visible = unsafe { IsWindowVisible(w).as_bool() };
     let minimized = unsafe { IsIconic(w).as_bool() };
     let zoomed = unsafe { IsZoomed(w).as_bool() };
+    let arranged = unsafe { IsWindowArranged(w).as_bool() };
     let has_owner = unsafe { GetWindow(w, GW_OWNER).is_ok_and(|o| !o.is_invalid()) };
 
     let mut pid = 0u32;
@@ -173,6 +180,7 @@ pub fn inspect(h: isize) -> Option<Inspected> {
     Some(Inspected {
         hwnd: h,
         info,
+        arranged,
         visible_rect,
         edges,
         monitor,
@@ -295,17 +303,25 @@ pub fn restore_animated(h: isize, restore_vis: IRect, restored_edges: Edges) -> 
 }
 
 /// Move a window so its *visible* frame lands exactly on `target_vis` in screen coordinates.
-/// If `was_maximized`, disables DWM transition animations briefly and clears `WS_MAXIMIZE` directly
-/// into the target rect via `SetWindowPlacement` (avoiding the shrink-flash stutter), then re-measures
-/// its true restored invisible frame edges and applies one bounded corrective delta pass.
-pub fn soft_move(h: isize, target_vis: IRect, was_maximized: bool) -> bool {
+/// If `was_maximized` or `was_arranged` (Windows 11 Aero Snap / Snap Assist), disables DWM
+/// transition animations briefly and clears the maximized/arranged state via `SetWindowPlacement`
+/// (preserving focus and Z-order for background windows), then re-measures its true restored
+/// invisible frame edges and applies one bounded corrective delta pass.
+pub fn soft_move(h: isize, target_vis: IRect, was_maximized: bool, was_arranged: bool) -> bool {
     if !exists(h) {
         return false;
     }
     let w = hwnd(h);
     unsafe {
-        let _guard = was_maximized.then(|| TransitionGuard::disable(w));
-        if was_maximized {
+        let needs_unarrange = was_maximized || was_arranged;
+        let _guard = needs_unarrange.then(|| TransitionGuard::disable(w));
+        let is_fg = GetForegroundWindow() == w;
+        let prev_z = (needs_unarrange && !is_fg)
+            .then(|| GetWindow(w, GW_HWNDPREV).ok())
+            .flatten()
+            .filter(|p| !p.is_invalid());
+
+        if needs_unarrange {
             let mut wp = WINDOWPLACEMENT {
                 length: size_of::<WINDOWPLACEMENT>() as u32,
                 ..Default::default()
@@ -314,7 +330,11 @@ pub fn soft_move(h: isize, target_vis: IRect, was_maximized: bool) -> bool {
                 let (off_x, off_y) = monitor::for_window(h)
                     .map(|m| (m.work_area.left - m.monitor_rect.left, m.work_area.top - m.monitor_rect.top))
                     .unwrap_or((0, 0));
-                wp.showCmd = SW_SHOWNORMAL.0 as u32;
+                wp.showCmd = if is_fg {
+                    SW_SHOWNORMAL.0 as u32
+                } else {
+                    SW_SHOWNOACTIVATE.0 as u32
+                };
                 wp.rcNormalPosition = RECT {
                     left: target_vis.left - off_x,
                     top: target_vis.top - off_y,
@@ -325,8 +345,9 @@ pub fn soft_move(h: isize, target_vis: IRect, was_maximized: bool) -> bool {
             } else {
                 false
             };
-            if !placed {
-                let _ = ShowWindow(w, SW_RESTORE);
+            if !placed || (was_arranged && IsWindowArranged(w).as_bool()) {
+                let cmd = if is_fg { SW_RESTORE } else { SW_SHOWNOACTIVATE };
+                let _ = ShowWindow(w, cmd);
             }
         }
         let Some((cur_win, cur_vis)) = measure_rects(w) else {
@@ -335,14 +356,18 @@ pub fn soft_move(h: isize, target_vis: IRect, was_maximized: bool) -> bool {
         let true_edges = Edges::from_rects(cur_win, cur_vis);
         let target_win = ease_core::apply_frame_edges(target_vis, true_edges);
 
+        let (insert_after, flags) = match prev_z {
+            Some(after) => (Some(after), SWP_NOACTIVATE | SWP_FRAMECHANGED),
+            None => (None, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED),
+        };
         if SetWindowPos(
             w,
-            None,
+            insert_after,
             target_win.left,
             target_win.top,
             target_win.width(),
             target_win.height(),
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            flags,
         )
         .is_err()
         {

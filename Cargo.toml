@@ -1,7 +1,6 @@
 [workspace]
 resolver = "2"
 members = [
-  "crates/motion",
   "crates/shapes",
   "crates/core",
   "crates/platform",
@@ -9,12 +8,11 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-ease-motion = { path = "crates/motion" }
 ease-shapes = { path = "crates/shapes" }
 ease-core = { path = "crates/core" }
 ease-platform = { path = "crates/platform" }
@@ -29,6 +27,7 @@ features = [
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
   "Win32_Graphics_Imaging",
+  "Win32_Storage_FileSystem",
   "Win32_System_Com",
   "Win32_System_Console",
   "Win32_System_LibraryLoader",

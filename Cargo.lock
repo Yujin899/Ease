@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ease"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "ease-core",
  "ease-platform",
@@ -15,21 +15,16 @@ dependencies = [
 
 [[package]]
 name = "ease-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
- "ease-motion",
  "ease-shapes",
  "serde",
  "toml 0.9.12+spec-1.1.0",
 ]
 
 [[package]]
-name = "ease-motion"
-version = "0.1.2"
-
-[[package]]
 name = "ease-platform"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "ease-core",
  "ease-shapes",
@@ -38,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "ease-shapes"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "serde",
 ]

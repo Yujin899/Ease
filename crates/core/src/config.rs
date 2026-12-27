@@ -1,6 +1,5 @@
 //! User configuration for Ease (`config.toml`).
 
-use ease_motion::{Motion, Speed, Style};
 use ease_shapes::{rgb, Color};
 use serde::{Deserialize, Serialize};
 
@@ -16,23 +15,6 @@ pub enum BorderStyle {
     SystemAccent,
     /// Explicit colours from `active_border_color` / `inactive_border_color`.
     Custom,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MotionStyleConfig {
-    #[default]
-    Springy,
-    Calm,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MotionSpeedConfig {
-    Relaxed,
-    #[default]
-    Normal,
-    Snappy,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -54,8 +36,6 @@ pub struct Config {
     pub inactive_border_color: String,
     pub soft_maximize: bool,
     pub pad_snapped: bool,
-    pub motion_style: MotionStyleConfig,
-    pub motion_speed: MotionSpeedConfig,
     /// Executable basenames to ignore (case-insensitive, e.g. `"vlc.exe"`).
     pub exclude_exes: Vec<String>,
     /// Window class names to ignore (exact match).
@@ -72,12 +52,10 @@ impl Default for Config {
             padding_right: None,
             snap_gap: 8,
             border_style: BorderStyle::WallpaperAccent,
-            active_border_color: "#52525a".to_string(),
+            active_border_color: "#6e6e78".to_string(),
             inactive_border_color: "#2c2c30".to_string(),
             soft_maximize: true,
             pad_snapped: true,
-            motion_style: MotionStyleConfig::Springy,
-            motion_speed: MotionSpeedConfig::Normal,
             exclude_exes: Vec::new(),
             exclude_classes: Vec::new(),
         }
@@ -105,17 +83,17 @@ impl Config {
     /// Resolve native Windows 11 `DWMWA_BORDER_COLOR` (`COLORREF`, `0x00BBGGRR`)
     /// for `(active_window, inactive_window)`.
     pub fn dwm_border_colorrefs(&self, wallpaper_accent: Option<Color>, system_accent: Option<Color>) -> (u32, u32) {
-        let default_active = rgb(0x52525a);
+        let default_active = rgb(0x6e6e78);
         let quiet_inactive = rgb(0x2a2a2e);
         let (active, inactive) = match self.border_style {
             BorderStyle::WallpaperAccent => (
                 wallpaper_accent
                     .or(system_accent)
-                    .map_or(default_active, |acc| acc.mix(Color::WHITE, 0.14)),
+                    .map_or(default_active, |acc| acc.mix(Color::WHITE, 0.24)),
                 quiet_inactive,
             ),
             BorderStyle::SystemAccent => (
-                system_accent.map_or(default_active, |acc| acc.mix(Color::WHITE, 0.14)),
+                system_accent.map_or(default_active, |acc| acc.mix(Color::WHITE, 0.24)),
                 quiet_inactive,
             ),
             BorderStyle::GlassRim => (default_active, rgb(0x2c2c30)),
@@ -125,19 +103,6 @@ impl Config {
             ),
         };
         (active.colorref(), inactive.colorref())
-    }
-
-    pub fn motion(&self, reduced: bool) -> Motion {
-        let style = match self.motion_style {
-            MotionStyleConfig::Springy => Style::Springy,
-            MotionStyleConfig::Calm => Style::Calm,
-        };
-        let speed = match self.motion_speed {
-            MotionSpeedConfig::Relaxed => Speed::Relaxed,
-            MotionSpeedConfig::Normal => Speed::Normal,
-            MotionSpeedConfig::Snappy => Speed::Snappy,
-        };
-        Motion { style, speed, reduced }
     }
 }
 
@@ -156,7 +121,7 @@ mod tests {
     #[test]
     fn partial_and_legacy_toml_keys_parse_cleanly() {
         let cfg = Config::parse(
-            "outer_padding = 14\nborder_style = \"wallpaper_accent\"\ncompositor_border = true\n",
+            "outer_padding = 14\nborder_style = \"wallpaper_accent\"\ncompositor_border = true\nmotion_style = \"springy\"\nmotion_speed = \"normal\"\n",
         )
         .unwrap();
         assert_eq!(cfg.outer_padding, 14);
@@ -172,11 +137,11 @@ mod tests {
         assert_eq!(def.border_style, BorderStyle::WallpaperAccent);
         let (wa, wi) = def.dwm_border_colorrefs(Some(rgb(0x4080ff)), None);
         assert_ne!(wa, wi);
-        assert_ne!(wa, 0x005a_5252);
+        assert_ne!(wa, rgb(0x6e6e78).colorref());
         assert_eq!(wi, rgb(0x2a2a2e).colorref());
         // Falls back to system accent when wallpaper is greyscale.
         let (fb, _) = def.dwm_border_colorrefs(None, Some(rgb(0x20a080)));
-        assert_ne!(fb, 0x005a_5252);
+        assert_ne!(fb, rgb(0x6e6e78).colorref());
 
         let sys = Config {
             border_style: BorderStyle::SystemAccent,
@@ -184,13 +149,13 @@ mod tests {
         };
         let (sa, si) = sys.dwm_border_colorrefs(None, Some(rgb(0x4080ff)));
         assert_ne!(sa, si);
-        assert_ne!(sa, 0x005a_5252);
+        assert_ne!(sa, rgb(0x6e6e78).colorref());
 
         let glass = Config {
             border_style: BorderStyle::GlassRim,
             ..Default::default()
         };
-        assert_eq!(glass.dwm_border_colorrefs(None, None), (0x005a_5252, 0x0030_2c2c));
+        assert_eq!(glass.dwm_border_colorrefs(None, None), (0x0078_6e6e, 0x0030_2c2c));
 
         let custom = Config {
             border_style: BorderStyle::Custom,
@@ -199,20 +164,5 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(custom.dwm_border_colorrefs(None, None), (0x0033_2211, 0x0066_5544));
-    }
-
-    #[test]
-    fn motion_respects_config_and_reduced_flag() {
-        let cfg = Config {
-            motion_style: MotionStyleConfig::Calm,
-            motion_speed: MotionSpeedConfig::Snappy,
-            ..Default::default()
-        };
-        let m = cfg.motion(false);
-        assert_eq!(m.style, Style::Calm);
-        assert_eq!(m.speed, Speed::Snappy);
-        assert_eq!(m.open_rise().unwrap().overshoot(), 0.0);
-        assert!(cfg.motion(true).open_rise().is_none());
-        assert!(cfg.motion(true).focus_pulse().is_zero());
     }
 }

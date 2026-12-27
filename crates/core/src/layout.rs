@@ -156,12 +156,13 @@ pub fn fallback_restore_rect(work_area: IRect) -> IRect {
 }
 
 /// High-level planner returning `(zone, target_visible, target_window_rect)` when a window
-/// should be padded or un-maximized according to `config`.
+/// should be padded, un-maximized, or un-arranged according to `config`.
 pub fn plan_window_rect(
     visible: IRect,
     work_area: IRect,
     edges: Edges,
     maximized: bool,
+    arranged: bool,
     dpi: u32,
     config: &Config,
 ) -> Option<(SnapZone, IRect, IRect)> {
@@ -197,7 +198,7 @@ pub fn plan_window_rect(
         return None;
     }
 
-    if !maximized && !needs_move(visible, target_vis, 2) {
+    if !maximized && !arranged && !needs_move(visible, target_vis, 2) {
         return None;
     }
 
@@ -258,29 +259,31 @@ mod tests {
         let edges = Edges::from_rects(irect(93, 100, 1007, 807), irect(100, 100, 1000, 800));
         assert_eq!(edges, Edges { left: 7, top: 0, right: 7, bottom: 7 });
 
-        let (zone, vis, win) = plan_window_rect(WORK, WORK, edges, true, 96, &cfg).unwrap();
+        let (zone, vis, win) = plan_window_rect(WORK, WORK, edges, true, false, 96, &cfg).unwrap();
         assert_eq!(zone, SnapZone::Maximized);
         assert_eq!(vis, irect(10, 54, 1910, 1070));
         assert_eq!(win, irect(3, 54, 1917, 1077));
 
         let raw_left = irect(0, 44, 960, 1080);
-        let (zone, vis_l, _) = plan_window_rect(raw_left, WORK, edges, false, 96, &cfg).unwrap();
+        let (zone, vis_l, _) = plan_window_rect(raw_left, WORK, edges, false, true, 96, &cfg).unwrap();
         assert_eq!(zone, SnapZone::LeftHalf);
         assert_eq!(vis_l, irect(10, 54, 956, 1070));
 
-        // Once already placed in the padded rect, planner returns None (no feedback loop).
-        assert_eq!(plan_window_rect(vis_l, WORK, edges, false, 96, &cfg), None);
+        // While Windows still reports arranged=true at the padded rect, plan triggers once to un-arrange.
+        assert!(plan_window_rect(vis_l, WORK, edges, false, true, 96, &cfg).is_some());
+        // Once un-arranged (arranged=false) at the padded rect, planner returns None (no feedback loop).
+        assert_eq!(plan_window_rect(vis_l, WORK, edges, false, false, 96, &cfg), None);
     }
 
     #[test]
     fn plan_respects_feature_toggles() {
         let mut cfg = Config::default();
         cfg.soft_maximize = false;
-        assert_eq!(plan_window_rect(WORK, WORK, Edges::default(), true, 96, &cfg), None);
+        assert_eq!(plan_window_rect(WORK, WORK, Edges::default(), true, false, 96, &cfg), None);
 
         cfg.pad_snapped = false;
         assert_eq!(
-            plan_window_rect(irect(0, 44, 960, 1080), WORK, Edges::default(), false, 96, &cfg),
+            plan_window_rect(irect(0, 44, 960, 1080), WORK, Edges::default(), false, true, 96, &cfg),
             None
         );
     }
@@ -293,7 +296,7 @@ mod tests {
             padding_left: Some(6),
             ..Default::default()
         };
-        let (_, vis, _) = plan_window_rect(WORK, WORK, Edges::default(), true, 96, &cfg).unwrap();
+        let (_, vis, _) = plan_window_rect(WORK, WORK, Edges::default(), true, false, 96, &cfg).unwrap();
         assert_eq!(vis, irect(6, 66, 1910, 1070));
     }
 
@@ -311,10 +314,10 @@ mod tests {
         let cfg = Config::default();
         // 8px Snap Assist divider offset on the center seam
         let snap_assist_left = irect(0, 44, 952, 1080);
-        let (zone, vis, _) = plan_window_rect(snap_assist_left, WORK, Edges::default(), false, 96, &cfg).unwrap();
+        let (zone, vis, _) = plan_window_rect(snap_assist_left, WORK, Edges::default(), false, true, 96, &cfg).unwrap();
         assert_eq!(zone, SnapZone::LeftHalf);
         assert_eq!(vis, irect(10, 54, 956, 1070));
-        // Already padded -> returns None (no feedback loop even with wider tolerance).
-        assert_eq!(plan_window_rect(vis, WORK, Edges::default(), false, 96, &cfg), None);
+        // Already padded & un-arranged -> returns None (no feedback loop even with wider tolerance).
+        assert_eq!(plan_window_rect(vis, WORK, Edges::default(), false, false, 96, &cfg), None);
     }
 }
