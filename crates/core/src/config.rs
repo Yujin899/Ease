@@ -111,11 +111,11 @@ impl Config {
             BorderStyle::WallpaperAccent => (
                 wallpaper_accent
                     .or(system_accent)
-                    .map_or(default_active, |acc| rgb(0x34343a).mix(acc, 0.65)),
+                    .map_or(default_active, |acc| acc.mix(Color::WHITE, 0.14)),
                 quiet_inactive,
             ),
             BorderStyle::SystemAccent => (
-                system_accent.map_or(default_active, |acc| rgb(0x34343a).mix(acc, 0.72)),
+                system_accent.map_or(default_active, |acc| acc.mix(Color::WHITE, 0.14)),
                 quiet_inactive,
             ),
             BorderStyle::GlassRim => (default_active, rgb(0x2c2c30)),

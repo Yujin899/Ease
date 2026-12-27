@@ -184,7 +184,7 @@ impl Engine {
         }
 
         let max_vis = self.max_padded_rect(insp.monitor.work_area, insp.monitor.dpi);
-        let tol = scale_px(6, insp.monitor.dpi);
+        let tol = scale_px(14, insp.monitor.dpi);
 
         // Track floating geometry & true restored frame edges so un-maximize toggles cleanly.
         if !insp.info.maximized {
@@ -210,6 +210,7 @@ impl Engine {
             let edges = self.restored_edges.get(&h).copied().unwrap_or_default();
             if window::restore_animated(h, restore_vis, edges) {
                 self.cooldown.insert(h, Instant::now());
+                let _ = window::apply_dwm_style(h, Some(self.border_for(h)));
                 if self.verbose {
                     println!(
                         "[ease] un-maximized hwnd=0x{h:x} -> ({}, {}) {}x{}",
@@ -235,6 +236,8 @@ impl Engine {
         ) {
             if window::soft_move(h, target_vis, insp.info.maximized) {
                 self.cooldown.insert(h, Instant::now());
+                // Re-apply DWM rounding + border after SWP_FRAMECHANGED so corners stay rounded.
+                let _ = window::apply_dwm_style(h, Some(self.border_for(h)));
                 if matches!(zone, SnapZone::Maximized) {
                     self.soft_maximized.insert(h);
                 } else {
@@ -262,7 +265,7 @@ impl Engine {
         self.dragging_hwnd = None;
         if let Some(insp) = window::inspect(h) {
             if !insp.info.maximized {
-                let tol = scale_px(6, insp.monitor.dpi);
+                let tol = scale_px(14, insp.monitor.dpi);
                 if detect_snap(insp.visible_rect, insp.monitor.work_area, false, tol).is_none() {
                     self.soft_maximized.remove(&h);
                     if !is_nearly_full(insp.visible_rect, insp.monitor.work_area) {
@@ -271,7 +274,8 @@ impl Engine {
                 }
             }
         }
-        self.process_window(h);
+        // Sweep all visible windows so Snap Assist sibling windows get padded & rounded too.
+        self.sweep_all();
     }
 
     fn sync_active_border(&mut self) {
@@ -284,15 +288,13 @@ impl Engine {
             0
         };
 
-        if next == self.active_hwnd {
-            return;
-        }
         let prev = self.active_hwnd;
         self.active_hwnd = next;
 
-        if prev != 0 && self.modified.contains(&prev) && window::exists(prev) {
+        if prev != 0 && prev != next && self.modified.contains(&prev) && window::exists(prev) {
             let _ = window::apply_dwm_style(prev, Some(self.inactive_border));
         }
+        // Always re-apply on the active window so apps that reset their DWM border/corners keep ours.
         if next != 0 && !self.elevated_skip.contains(&next) && window::exists(next) {
             if window::apply_dwm_style(next, Some(self.active_border)) {
                 self.modified.insert(next);

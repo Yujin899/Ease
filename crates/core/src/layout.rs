@@ -165,7 +165,8 @@ pub fn plan_window_rect(
     dpi: u32,
     config: &Config,
 ) -> Option<(SnapZone, IRect, IRect)> {
-    let tolerance = scale_px(6, dpi);
+    // Slightly wider tolerance so Windows 11 Snap Assist divider offsets are still detected.
+    let tolerance = scale_px(14, dpi);
     let zone = detect_snap(visible, work_area, maximized, tolerance)?;
 
     match zone {
@@ -303,5 +304,17 @@ mod tests {
         assert!(r.top > WORK.top && r.bottom < WORK.bottom);
         assert!(!is_nearly_full(r, WORK));
         assert!(is_nearly_full(irect(10, 54, 1910, 1070), WORK));
+    }
+
+    #[test]
+    fn detects_snap_assist_offset_and_does_not_loop() {
+        let cfg = Config::default();
+        // 8px Snap Assist divider offset on the center seam
+        let snap_assist_left = irect(0, 44, 952, 1080);
+        let (zone, vis, _) = plan_window_rect(snap_assist_left, WORK, Edges::default(), false, 96, &cfg).unwrap();
+        assert_eq!(zone, SnapZone::LeftHalf);
+        assert_eq!(vis, irect(10, 54, 956, 1070));
+        // Already padded -> returns None (no feedback loop even with wider tolerance).
+        assert_eq!(plan_window_rect(vis, WORK, Edges::default(), false, 96, &cfg), None);
     }
 }
