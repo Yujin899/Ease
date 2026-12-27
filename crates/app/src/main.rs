@@ -7,11 +7,14 @@ use ease_core::{
 };
 use ease_platform::events::{self, WinEvent};
 use ease_platform::monitor;
+use ease_platform::startup;
 use ease_platform::wallpaper;
 use ease_platform::window;
 use ease_shapes::{Color, IRect};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -32,10 +35,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const CLASS_NAME: PCWSTR = w!("EaseMessageWindow");
 const WAKE_MSG: u32 = WM_APP + 1;
+const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
 const MOVE_COOLDOWN: Duration = Duration::from_millis(150);
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const HELP: &str = "ease [option]
   (nothing)       start the background companion daemon
+  --install       install to %LOCALAPPDATA%\\Programs\\Ease, enable startup, and launch
+  --uninstall     stop Ease, disable startup, remove installed copy, restore DWM defaults
+  --startup       enable launching this executable with Windows
+  --no-startup    disable launching Ease with Windows
   --verbose, -v   print diagnostic events to the attached console
   --init-config   create default %LOCALAPPDATA%\\Ease\\config.toml if missing
   --quit          stop the running Ease instance and restore DWM defaults
@@ -87,6 +96,7 @@ struct Engine {
     config: Config,
     verbose: bool,
     wallpaper_accent: Option<Color>,
+    system_accent: Option<Color>,
     active_border: u32,
     inactive_border: u32,
     active_hwnd: isize,
@@ -100,12 +110,18 @@ struct Engine {
 }
 
 impl Engine {
-    fn new(config: Config, verbose: bool, wallpaper_accent: Option<Color>) -> Self {
-        let (active_border, inactive_border) = config.dwm_border_colorrefs(wallpaper_accent);
+    fn new(
+        config: Config,
+        verbose: bool,
+        wallpaper_accent: Option<Color>,
+        system_accent: Option<Color>,
+    ) -> Self {
+        let (active_border, inactive_border) = config.dwm_border_colorrefs(wallpaper_accent, system_accent);
         Self {
             config,
             verbose,
             wallpaper_accent,
+            system_accent,
             active_border,
             inactive_border,
             active_hwnd: 0,
@@ -309,15 +325,19 @@ impl Engine {
         self.sync_active_border();
     }
 
-    fn refresh_wallpaper_accent(&mut self) {
+    fn refresh_accents(&mut self) {
         self.wallpaper_accent = wallpaper::accent_color();
-        let (a, i) = self.config.dwm_border_colorrefs(self.wallpaper_accent);
+        self.system_accent = wallpaper::system_accent_color();
+        let (a, i) = self
+            .config
+            .dwm_border_colorrefs(self.wallpaper_accent, self.system_accent);
         self.active_border = a;
         self.inactive_border = i;
         if self.verbose {
             println!(
-                "[ease] wallpaper accent updated: {:?}",
-                self.wallpaper_accent.map(|c| c.hex())
+                "[ease] accents updated (wallpaper={:?}, system={:?})",
+                self.wallpaper_accent.map(|c| c.hex()),
+                self.system_accent.map(|c| c.hex())
             );
         }
         let all: Vec<isize> = self.modified.iter().copied().collect();
@@ -418,7 +438,15 @@ unsafe extern "system" fn wnd_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
         WM_SETTINGCHANGE if w.0 == SPI_SETDESKWALLPAPER.0 as usize => {
             ENGINE.with_borrow_mut(|e| {
                 if let Some(e) = e {
-                    e.refresh_wallpaper_accent();
+                    e.refresh_accents();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_DWMCOLORIZATIONCOLORCHANGED => {
+            ENGINE.with_borrow_mut(|e| {
+                if let Some(e) = e {
+                    e.refresh_accents();
                 }
             });
             LRESULT(0)
@@ -463,6 +491,24 @@ unsafe extern "system" fn ctrl_handler(ctrl_type: u32) -> BOOL {
     false.into()
 }
 
+fn stop_running_and_wait(target_path: Option<&Path>) {
+    if let Some(h) = find_existing() {
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_secs(3) {
+        let gone = find_existing().is_none();
+        let unlocked = target_path
+            .is_none_or(|p| !p.exists() || std::fs::OpenOptions::new().write(true).open(p).is_ok());
+        if gone && unlocked {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn find_existing() -> Option<HWND> {
     unsafe { FindWindowW(CLASS_NAME, None).ok().filter(|h| !h.is_invalid()) }
 }
@@ -501,9 +547,20 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let verbose = args.iter().any(|a| a == "--verbose" || a == "-v");
     let wants_console = verbose
-        || args
-            .iter()
-            .any(|a| matches!(a.as_str(), "--help" | "-h" | "/?" | "--version" | "--init-config"));
+        || args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "--help"
+                    | "-h"
+                    | "/?"
+                    | "--version"
+                    | "--init-config"
+                    | "--install"
+                    | "--uninstall"
+                    | "--startup"
+                    | "--no-startup"
+            )
+        });
     if wants_console {
         let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     }
@@ -525,12 +582,71 @@ fn main() {
         return;
     }
 
-    if args.iter().any(|a| a == "--quit") {
-        if let Some(h) = find_existing() {
-            unsafe {
-                let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+    if args.iter().any(|a| a == "--install") {
+        let dest = startup::installed_exe();
+        let current = std::env::current_exe().unwrap_or_default();
+        stop_running_and_wait(Some(&dest));
+        if current != dest {
+            if let Err(err) = std::fs::create_dir_all(startup::install_dir())
+                .and_then(|_| std::fs::copy(&current, &dest).map(|_| ()))
+            {
+                eprintln!("[ease] install failed: {err}");
+                std::process::exit(1);
             }
         }
+        if let Err(err) = startup::set_autostart(&dest, true) {
+            eprintln!("[ease] failed to enable startup: {err}");
+            std::process::exit(1);
+        }
+        if let Err(err) = Command::new(&dest).creation_flags(CREATE_NO_WINDOW).spawn() {
+            eprintln!("[ease] installed, but failed to launch {}: {err}", dest.display());
+            std::process::exit(1);
+        }
+        println!("[ease] installed and enabled startup: {}", dest.display());
+        return;
+    }
+
+    if args.iter().any(|a| a == "--uninstall") {
+        let dest = startup::installed_exe();
+        let current = std::env::current_exe().unwrap_or_default();
+        stop_running_and_wait(Some(&dest));
+        let _ = startup::set_autostart(&dest, false);
+        for h in window::enum_top_level() {
+            window::restore_dwm_style(h);
+        }
+        if current != dest && dest.exists() {
+            if let Err(err) = std::fs::remove_file(&dest) {
+                eprintln!("[ease] failed to remove {}: {err}", dest.display());
+            } else {
+                let _ = std::fs::remove_dir(startup::install_dir());
+            }
+        }
+        println!("[ease] uninstalled and removed startup entry");
+        return;
+    }
+
+    if args.iter().any(|a| a == "--startup") {
+        let current = std::env::current_exe().unwrap_or_default();
+        if let Err(err) = startup::set_autostart(&current, true) {
+            eprintln!("[ease] failed to enable startup: {err}");
+            std::process::exit(1);
+        }
+        println!("[ease] startup enabled: {}", current.display());
+        return;
+    }
+
+    if args.iter().any(|a| a == "--no-startup") {
+        let current = std::env::current_exe().unwrap_or_default();
+        if let Err(err) = startup::set_autostart(&current, false) {
+            eprintln!("[ease] failed to disable startup: {err}");
+            std::process::exit(1);
+        }
+        println!("[ease] startup disabled");
+        return;
+    }
+
+    if args.iter().any(|a| a == "--quit") {
+        stop_running_and_wait(None);
         return;
     }
 
@@ -570,15 +686,17 @@ fn main() {
     }
 
     let accent = wallpaper::accent_color();
+    let sys_accent = wallpaper::system_accent_color();
     if verbose {
         println!(
-            "[ease] native DWM borders active (style={:?}, wallpaper accent={:?})",
+            "[ease] native DWM borders active (style={:?}, wallpaper={:?}, system={:?})",
             config.border_style,
-            accent.map(|c| c.hex())
+            accent.map(|c| c.hex()),
+            sys_accent.map(|c| c.hex())
         );
     }
 
-    let mut engine = Engine::new(config, verbose, accent);
+    let mut engine = Engine::new(config, verbose, accent, sys_accent);
     engine.sweep_all();
     ENGINE.set(Some(engine));
 

@@ -2,7 +2,7 @@
 
 use ease_shapes::color::{accent, Color};
 use std::path::PathBuf;
-use windows::core::{Interface, HSTRING};
+use windows::core::{w, Interface, HSTRING};
 use windows::Win32::Foundation::GENERIC_READ;
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICBitmapSource, IWICImagingFactory,
@@ -10,6 +10,7 @@ use windows::Win32::Graphics::Imaging::{
     WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
@@ -85,4 +86,32 @@ pub fn accent_color() -> Option<Color> {
     };
 
     accent(&rgba)
+}
+
+/// Read the Windows Personalization accent colour from `HKCU\Software\Microsoft\Windows\DWM\AccentColor`
+/// (`0xAABBGGRR` DWORD).
+pub fn system_accent_color() -> Option<Color> {
+    let mut val = 0u32;
+    let mut len = size_of::<u32>() as u32;
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\DWM"),
+            w!("AccentColor"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut val as *mut _ as _),
+            Some(&mut len),
+        )
+    }
+    .is_ok();
+    if !ok {
+        return None;
+    }
+    Some(Color {
+        r: (val & 0xff) as f32 / 255.0,
+        g: ((val >> 8) & 0xff) as f32 / 255.0,
+        b: ((val >> 16) & 0xff) as f32 / 255.0,
+        a: 1.0,
+    })
 }

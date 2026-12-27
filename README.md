@@ -5,8 +5,8 @@ A lightweight Windows 11 window-framing companion built in pure Rust to pair cle
 ## Features (v1)
 
 - **Native Windows 11 DWM Borders** — Uses `DWMWCP_ROUND` and `DWMWA_BORDER_COLOR` directly inside each window's own frame: zero overlay lag, zero detachment, zero DLL injection.
-  - **Active / Inactive distinction:** Subtle hairline on the active window (`#52525a`) and dimmer hairline on unfocused windows (`#2c2c30`).
-  - **Border styles:** `glass_rim` (default neutral hairline), `wallpaper_accent` (gently tinted from your current desktop wallpaper via WIC, updates live on wallpaper change), or `custom` hex colors.
+  - **Active / Inactive distinction:** Focused window gets a tasteful accent-tinted hairline (derived from your wallpaper by default, matching Smooth, or your Windows accent color), while unfocused windows stay quiet dark grey (`#2a2a2e`).
+  - **Border styles:** `wallpaper_accent` (default, updates live on wallpaper change), `system_accent` (Windows Personalization accent, updates live), `glass_rim` (neutral `#52525a` hairline), or `custom` hex colors.
 - **DPI-Aware Window Padding** — Respects Smooth's AppBar work area (`GetMonitorInfoW -> rcWork`) with zero hardcoded bar heights.
   - **Soft-maximize:** Converts maximized windows into padded floating windows inside `rcWork`, compensating for invisible `DWMWA_EXTENDED_FRAME_BOUNDS` edges with a 1-pass delta correction for consistent gaps across Chromium/Electron/Win32 apps.
   - **Maximize ↔ Un-maximize toggle:** Remembers each window's floating size (with a centered 72% × 76% fallback if already full-sized on launch) and uses Windows 11's native GPU DWM shrink transition on restore.
@@ -17,6 +17,10 @@ A lightweight Windows 11 window-framing companion built in pure Rust to pair cle
 
 ```powershell
 ease.exe                # start silently in the background
+ease.exe --install      # install to %LOCALAPPDATA%\Programs\Ease, enable startup, and launch
+ease.exe --uninstall    # stop, disable startup, remove installed copy, restore DWM defaults
+ease.exe --startup      # enable launching this executable with Windows
+ease.exe --no-startup   # disable launching Ease with Windows
 ease.exe --verbose      # attach to console and log events
 ease.exe --init-config  # create default %LOCALAPPDATA%\Ease\config.toml
 ease.exe --quit         # stop running instance and restore DWM defaults
@@ -37,7 +41,7 @@ outer_padding = 10            # logical px (96 DPI)
 # padding_right = 10
 snap_gap = 8                  # gap between snapped windows (logical px)
 
-border_style = "glass_rim"    # "glass_rim" | "wallpaper_accent" | "custom"
+border_style = "wallpaper_accent"   # "wallpaper_accent" | "system_accent" | "glass_rim" | "custom"
 active_border_color = "#52525a"
 inactive_border_color = "#2c2c30"
 

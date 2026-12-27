@@ -8,10 +8,12 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum BorderStyle {
     /// Subtle Apple-like neutral cool-grey 1px native DWM hairline.
-    #[default]
     GlassRim,
-    /// Native DWM hairline gently tinted from the desktop wallpaper (matches Smooth).
+    /// Native DWM hairline tinted from the desktop wallpaper (matches Smooth).
+    #[default]
     WallpaperAccent,
+    /// Native DWM hairline tinted from the Windows Personalization accent colour.
+    SystemAccent,
     /// Explicit colours from `active_border_color` / `inactive_border_color`.
     Custom,
 }
@@ -69,7 +71,7 @@ impl Default for Config {
             padding_left: None,
             padding_right: None,
             snap_gap: 8,
-            border_style: BorderStyle::GlassRim,
+            border_style: BorderStyle::WallpaperAccent,
             active_border_color: "#52525a".to_string(),
             inactive_border_color: "#2c2c30".to_string(),
             soft_maximize: true,
@@ -102,18 +104,24 @@ impl Config {
 
     /// Resolve native Windows 11 `DWMWA_BORDER_COLOR` (`COLORREF`, `0x00BBGGRR`)
     /// for `(active_window, inactive_window)`.
-    pub fn dwm_border_colorrefs(&self, wallpaper_accent: Option<Color>) -> (u32, u32) {
+    pub fn dwm_border_colorrefs(&self, wallpaper_accent: Option<Color>, system_accent: Option<Color>) -> (u32, u32) {
         let default_active = rgb(0x52525a);
-        let default_inactive = rgb(0x2c2c30);
+        let quiet_inactive = rgb(0x2a2a2e);
         let (active, inactive) = match self.border_style {
-            BorderStyle::GlassRim => (default_active, default_inactive),
-            BorderStyle::WallpaperAccent => match wallpaper_accent {
-                Some(acc) => (rgb(0x3e3e44).mix(acc, 0.35), rgb(0x2a2a2e).mix(acc, 0.12)),
-                None => (default_active, default_inactive),
-            },
+            BorderStyle::WallpaperAccent => (
+                wallpaper_accent
+                    .or(system_accent)
+                    .map_or(default_active, |acc| rgb(0x34343a).mix(acc, 0.65)),
+                quiet_inactive,
+            ),
+            BorderStyle::SystemAccent => (
+                system_accent.map_or(default_active, |acc| rgb(0x34343a).mix(acc, 0.72)),
+                quiet_inactive,
+            ),
+            BorderStyle::GlassRim => (default_active, rgb(0x2c2c30)),
             BorderStyle::Custom => (
                 Color::parse(&self.active_border_color).unwrap_or(default_active),
-                Color::parse(&self.inactive_border_color).unwrap_or(default_inactive),
+                Color::parse(&self.inactive_border_color).unwrap_or(rgb(0x2c2c30)),
             ),
         };
         (active.colorref(), inactive.colorref())
@@ -160,16 +168,29 @@ mod tests {
 
     #[test]
     fn dwm_border_colorrefs_resolve_for_each_style() {
-        let glass = Config::default();
-        assert_eq!(glass.dwm_border_colorrefs(None), (0x005a_5252, 0x0030_2c2c));
+        let def = Config::default();
+        assert_eq!(def.border_style, BorderStyle::WallpaperAccent);
+        let (wa, wi) = def.dwm_border_colorrefs(Some(rgb(0x4080ff)), None);
+        assert_ne!(wa, wi);
+        assert_ne!(wa, 0x005a_5252);
+        assert_eq!(wi, rgb(0x2a2a2e).colorref());
+        // Falls back to system accent when wallpaper is greyscale.
+        let (fb, _) = def.dwm_border_colorrefs(None, Some(rgb(0x20a080)));
+        assert_ne!(fb, 0x005a_5252);
 
-        let wall = Config {
-            border_style: BorderStyle::WallpaperAccent,
+        let sys = Config {
+            border_style: BorderStyle::SystemAccent,
             ..Default::default()
         };
-        let (a, i) = wall.dwm_border_colorrefs(Some(rgb(0x4080ff)));
-        assert_ne!(a, i);
-        assert_ne!(a, 0x005a_5252);
+        let (sa, si) = sys.dwm_border_colorrefs(None, Some(rgb(0x4080ff)));
+        assert_ne!(sa, si);
+        assert_ne!(sa, 0x005a_5252);
+
+        let glass = Config {
+            border_style: BorderStyle::GlassRim,
+            ..Default::default()
+        };
+        assert_eq!(glass.dwm_border_colorrefs(None, None), (0x005a_5252, 0x0030_2c2c));
 
         let custom = Config {
             border_style: BorderStyle::Custom,
@@ -177,7 +198,7 @@ mod tests {
             inactive_border_color: "#445566".to_string(),
             ..Default::default()
         };
-        assert_eq!(custom.dwm_border_colorrefs(None), (0x0033_2211, 0x0066_5544));
+        assert_eq!(custom.dwm_border_colorrefs(None, None), (0x0033_2211, 0x0066_5544));
     }
 
     #[test]
