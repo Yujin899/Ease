@@ -49,15 +49,24 @@ outer_padding = 10            # logical px (96 DPI)
 snap_gap = 8                  # gap between snapped windows (logical px)
 
 border_style = "wallpaper_accent"   # "wallpaper_accent" | "system_accent" | "glass_rim" | "custom"
+corner_style = "round"              # "round" | "round_small" | "square" | "default"
 active_border_color = "#6e6e78"
-inactive_border_color = "#2c2c30"
+inactive_border_color = "none"      # "none" | "default" | "#rrggbb"
 
 soft_maximize = true
 pad_snapped = true
 ui_theme = "auto"             # "auto" | "dark" | "light"
 
-exclude_exes = []             # e.g. ["vlc.exe"]
+exclude_exes = []             # e.g. ["vlc.exe"] (treated as mode = "ignore")
 exclude_classes = []
+
+# Optional per-window rules (first matching rule wins):
+# [[window_rules]]
+# exe = "spotify.exe"
+# mode = "float"              # "manage" | "float" | "ignore"
+# corner_style = "round_small"
+# active_border_color = "#1db954"
+# inactive_border_color = "none"
 ```
 
 ## Build

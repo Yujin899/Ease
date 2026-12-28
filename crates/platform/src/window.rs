@@ -1,14 +1,14 @@
 //! Window inspection, DWM corner/border styling, and DPI-exact soft moves.
 
 use crate::monitor::{self, MonitorInfo};
-use ease_core::{Edges, WindowInfo};
+use ease_core::{CornerStyle, Edges, WindowInfo};
 use ease_shapes::{irect, IRect};
 use windows::core::{w, BOOL, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_DEFAULT,
     DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT,
-    DWMWCP_ROUND,
+    DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWCP_ROUNDSMALL,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -202,6 +202,7 @@ pub fn inspect(h: isize) -> Option<Inspected> {
     let info = WindowInfo {
         exe_name,
         class_name: class,
+        title: window_title(w),
         visible,
         cloaked: cloaked(w),
         minimized,
@@ -228,16 +229,23 @@ pub fn inspect(h: isize) -> Option<Inspected> {
     })
 }
 
-/// Apply native Windows 11 rounded corners and an optional DWM border COLORREF (`0x00BBGGRR`).
+/// Apply native Windows 11 corner rounding preference and an optional DWM border COLORREF
+/// (`0x00BBGGRR` or `DWM_COLOR_NONE` / `DWM_COLOR_DEFAULT`).
 /// Returns `false` if Windows rejects the call (e.g. elevated window).
-pub fn apply_dwm_style(h: isize, border_colorref: Option<u32>) -> bool {
+pub fn apply_dwm_style(h: isize, corner: CornerStyle, border_colorref: Option<u32>) -> bool {
     let w = hwnd(h);
-    let corner = DWMWCP_ROUND.0 as u32;
+    let corner_pref = match corner {
+        CornerStyle::Round => DWMWCP_ROUND,
+        CornerStyle::RoundSmall => DWMWCP_ROUNDSMALL,
+        CornerStyle::Square => DWMWCP_DONOTROUND,
+        CornerStyle::Default => DWMWCP_DEFAULT,
+    }
+    .0 as u32;
     let ok = unsafe {
         DwmSetWindowAttribute(
             w,
             DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner as *const _ as _,
+            &corner_pref as *const _ as _,
             size_of::<u32>() as u32,
         )
     }
@@ -422,7 +430,7 @@ pub fn soft_move(h: isize, target_vis: IRect, was_maximized: bool, was_arranged:
             let dr = target_vis.right - post_vis.right;
             let db = target_vis.bottom - post_vis.bottom;
             let any_diff = dl != 0 || dt != 0 || dr != 0 || db != 0;
-            let bounded = dl.abs() <= 40 && dt.abs() <= 40 && dr.abs() <= 40 && db.abs() <= 40;
+            let bounded = dl.abs() <= 120 && dt.abs() <= 120 && dr.abs() <= 120 && db.abs() <= 120;
             if any_diff && bounded {
                 let corrected = irect(
                     post_win.left + dl,

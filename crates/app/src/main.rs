@@ -4,8 +4,9 @@
 mod update;
 
 use ease_core::{
-    classify, detect_snap, fallback_restore_rect, is_nearly_full, needs_move, plan_window_rect, scale_px,
-    target_visible_rect_edges, Config, Decision, Edges, SnapZone,
+    classify, detect_snap, fallback_restore_rect, is_nearly_full, needs_move, plan_window_rect, resolve_rule,
+    scale_px, target_visible_rect_edges, Config, CornerStyle, Decision, Edges, ResolvedRule, SnapZone, WindowInfo,
+    WindowMode,
 };
 use ease_platform::config_watch;
 use ease_platform::events::{self, WinEvent};
@@ -16,7 +17,7 @@ use ease_platform::wallpaper;
 use ease_platform::window;
 use ease_shapes::{Color, IRect};
 use ease_ui::{HostBridge, UpdateInfo};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -50,10 +51,15 @@ const CHECK_UPDATE_MSG: u32 = WM_APP + 6;
 const INSTALL_UPDATE_MSG: u32 = WM_APP + 7;
 const TRAY_MSG: u32 = WM_APP + 10;
 const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
+const WM_POWERBROADCAST: u32 = 0x0218;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 const SWEEP_TIMER_ID: usize = 1;
 const UPDATE_INIT_TIMER_ID: usize = 2;
 const UPDATE_POLL_TIMER_ID: usize = 3;
+const RELAYOUT_TIMER_ID: usize = 4;
 const SWEEP_DEBOUNCE_MS: u32 = 120;
+const RELAYOUT_DEBOUNCE_MS: u32 = 450;
 const UPDATE_INIT_DELAY_MS: u32 = 30_000;
 const UPDATE_POLL_INTERVAL_MS: u32 = 6 * 60 * 60 * 1000;
 const MOVE_COOLDOWN: Duration = Duration::from_millis(150);
@@ -118,6 +124,17 @@ fn load_config(verbose: bool) -> Config {
     try_load_config(verbose).unwrap_or_default()
 }
 
+#[derive(Default)]
+struct WindowState {
+    modified: bool,
+    elevated_skip: bool,
+    cooldown: Option<Instant>,
+    soft_maximized: bool,
+    placed_zone: Option<(SnapZone, IRect)>,
+    pre_max_rect: Option<IRect>,
+    restored_edges: Option<Edges>,
+}
+
 struct Engine {
     config: Config,
     verbose: bool,
@@ -131,14 +148,8 @@ struct Engine {
     active_border: u32,
     inactive_border: u32,
     active_hwnd: isize,
-    modified: HashSet<isize>,
-    elevated_skip: HashSet<isize>,
-    cooldown: HashMap<isize, Instant>,
     dragging_hwnd: Option<isize>,
-    soft_maximized: HashSet<isize>,
-    placed_zone: HashMap<isize, (SnapZone, IRect)>,
-    pre_max_rect: HashMap<isize, IRect>,
-    restored_edges: HashMap<isize, Edges>,
+    windows: HashMap<isize, WindowState>,
 }
 
 impl Engine {
@@ -176,14 +187,8 @@ impl Engine {
             active_border,
             inactive_border,
             active_hwnd: 0,
-            modified: HashSet::new(),
-            elevated_skip: HashSet::new(),
-            cooldown: HashMap::new(),
             dragging_hwnd: None,
-            soft_maximized: HashSet::new(),
-            placed_zone: HashMap::new(),
-            pre_max_rect: HashMap::new(),
-            restored_edges: HashMap::new(),
+            windows: HashMap::new(),
         }
     }
 
@@ -244,6 +249,9 @@ impl Engine {
             }
         } else {
             self.tray.set_tip("Ease");
+            for st in self.windows.values_mut() {
+                st.elevated_skip = false;
+            }
             self.sweep_all();
             if self.verbose {
                 println!("[ease] resumed");
@@ -272,12 +280,52 @@ impl Engine {
         }
     }
 
+    fn schedule_relayout(&self) {
+        unsafe {
+            let _ = SetTimer(Some(self.msg_hwnd), RELAYOUT_TIMER_ID, RELAYOUT_DEBOUNCE_MS, None);
+        }
+    }
+
+    fn on_relayout_timer(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.msg_hwnd), RELAYOUT_TIMER_ID);
+        }
+        if self.dragging_hwnd.is_none() {
+            self.relayout_tracked(true);
+            self.sweep_all();
+        }
+    }
+
+    fn prune_dead(&mut self) {
+        self.windows.retain(|&h, _| window::exists(h));
+        if self.active_hwnd != 0 && !window::exists(self.active_hwnd) {
+            self.active_hwnd = 0;
+        }
+        if self.dragging_hwnd.is_some_and(|h| !window::exists(h)) {
+            self.dragging_hwnd = None;
+        }
+    }
+
     fn border_for(&self, h: isize) -> u32 {
         if h == self.active_hwnd {
             self.active_border
         } else {
             self.inactive_border
         }
+    }
+
+    fn style_for(&self, info: &WindowInfo, h: isize) -> (ResolvedRule, CornerStyle, u32) {
+        let rule = resolve_rule(info, &self.config);
+        let corner = rule.corner_style;
+        let border = if rule.active_border_color.is_some() || rule.inactive_border_color.is_some() {
+            let (a, i) = self
+                .config
+                .resolve_dwm_colors(&rule, self.wallpaper_accent, self.system_accent);
+            if h == self.active_hwnd { a } else { i }
+        } else {
+            self.border_for(h)
+        };
+        (rule, corner, border)
     }
 
     fn padded_rect_for(&self, zone: SnapZone, work_area: IRect, dpi: u32) -> IRect {
@@ -297,7 +345,12 @@ impl Engine {
     }
 
     fn process_window(&mut self, h: isize) {
-        if self.is_paused() || h == 0 || !window::exists(h) || self.elevated_skip.contains(&h) || window::is_d3d_fullscreen() {
+        if self.is_paused()
+            || h == 0
+            || !window::exists(h)
+            || self.windows.get(&h).is_some_and(|s| s.elevated_skip)
+            || window::is_d3d_fullscreen()
+        {
             return;
         }
         let Some(insp) = window::inspect(h) else {
@@ -307,18 +360,28 @@ impl Engine {
             return;
         }
 
-        if !window::apply_dwm_style(h, Some(self.border_for(h))) {
+        let (rule, corner, border) = self.style_for(&insp.info, h);
+        if !window::apply_dwm_style(h, corner, Some(border)) {
             if self.verbose {
                 println!("[ease] skip elevated/protected hwnd=0x{h:x} ({})", insp.info.exe_name);
             }
-            self.elevated_skip.insert(h);
+            self.windows.entry(h).or_default().elevated_skip = true;
             return;
         }
-        self.modified.insert(h);
+        self.windows.entry(h).or_default().modified = true;
+
+        if rule.mode == WindowMode::Float {
+            if let Some(st) = self.windows.get_mut(&h) {
+                st.soft_maximized = false;
+                st.placed_zone = None;
+            }
+            return;
+        }
 
         let cooling = self
-            .cooldown
+            .windows
             .get(&h)
+            .and_then(|s| s.cooldown)
             .is_some_and(|t| t.elapsed() < MOVE_COOLDOWN);
         if cooling {
             return;
@@ -329,45 +392,48 @@ impl Engine {
 
         // Track floating geometry & true restored frame edges so un-maximize toggles cleanly.
         if !insp.info.maximized {
-            self.restored_edges.insert(h, insp.edges);
             let detected = detect_snap(insp.visible_rect, insp.monitor.work_area, false, tol);
+            let target_opt = detected.map(|z| (z, self.padded_rect_for(z, insp.monitor.work_area, insp.monitor.dpi)));
+            let st = self.windows.entry(h).or_default();
+            st.restored_edges = Some(insp.edges);
             if !needs_move(insp.visible_rect, max_vis, tol) {
-                self.soft_maximized.insert(h);
-                self.placed_zone.insert(h, (SnapZone::Maximized, max_vis));
+                st.soft_maximized = true;
+                st.placed_zone = Some((SnapZone::Maximized, max_vis));
             } else if !insp.arranged && detected.is_none() {
-                self.soft_maximized.remove(&h);
-                if self
+                st.soft_maximized = false;
+                if st
                     .placed_zone
-                    .get(&h)
-                    .is_some_and(|(_, r)| needs_move(insp.visible_rect, *r, 4))
+                    .is_some_and(|(_, r)| needs_move(insp.visible_rect, r, 4))
                 {
-                    self.placed_zone.remove(&h);
+                    st.placed_zone = None;
                 }
                 if !is_nearly_full(insp.visible_rect, insp.monitor.work_area) {
-                    self.pre_max_rect.insert(h, insp.visible_rect);
+                    st.pre_max_rect = Some(insp.visible_rect);
                 }
             } else {
-                self.soft_maximized.remove(&h);
-                if let Some(zone) = detected {
-                    let target = self.padded_rect_for(zone, insp.monitor.work_area, insp.monitor.dpi);
+                st.soft_maximized = false;
+                if let Some((zone, target)) = target_opt {
                     if !needs_move(insp.visible_rect, target, 4) {
-                        self.placed_zone.insert(h, (zone, target));
+                        st.placed_zone = Some((zone, target));
                     }
                 }
             }
-        } else if self.config.soft_maximize && self.soft_maximized.remove(&h) {
-            self.placed_zone.remove(&h);
+        } else if self.config.soft_maximize && self.windows.get(&h).is_some_and(|s| s.soft_maximized) {
+            let (restore_vis, edges) = {
+                let st = self.windows.entry(h).or_default();
+                st.soft_maximized = false;
+                st.placed_zone = None;
+                let r = st
+                    .pre_max_rect
+                    .filter(|r| !is_nearly_full(*r, insp.monitor.work_area))
+                    .unwrap_or_else(|| fallback_restore_rect(insp.monitor.work_area));
+                let e = st.restored_edges.unwrap_or_default();
+                (r, e)
+            };
             // Second maximize click on a soft-maximized window -> native GPU DWM shrink restore.
-            let restore_vis = self
-                .pre_max_rect
-                .get(&h)
-                .copied()
-                .filter(|r| !is_nearly_full(*r, insp.monitor.work_area))
-                .unwrap_or_else(|| fallback_restore_rect(insp.monitor.work_area));
-            let edges = self.restored_edges.get(&h).copied().unwrap_or_default();
             if window::restore_animated(h, restore_vis, edges) {
-                self.cooldown.insert(h, Instant::now());
-                let _ = window::apply_dwm_style(h, Some(self.border_for(h)));
+                self.windows.entry(h).or_default().cooldown = Some(Instant::now());
+                let _ = window::apply_dwm_style(h, corner, Some(border));
                 if self.verbose {
                     println!(
                         "[ease] un-maximized hwnd=0x{h:x} -> ({}, {}) {}x{}",
@@ -378,7 +444,7 @@ impl Engine {
                     );
                 }
             } else {
-                self.elevated_skip.insert(h);
+                self.windows.entry(h).or_default().elevated_skip = true;
             }
             return;
         }
@@ -393,15 +459,12 @@ impl Engine {
             &self.config,
         ) {
             if window::soft_move(h, target_vis, insp.info.maximized, insp.arranged) {
-                self.cooldown.insert(h, Instant::now());
+                let _ = window::apply_dwm_style(h, corner, Some(border));
+                let st = self.windows.entry(h).or_default();
+                st.cooldown = Some(Instant::now());
                 // Re-apply DWM rounding + border after SWP_FRAMECHANGED so corners stay rounded.
-                let _ = window::apply_dwm_style(h, Some(self.border_for(h)));
-                if matches!(zone, SnapZone::Maximized) {
-                    self.soft_maximized.insert(h);
-                } else {
-                    self.soft_maximized.remove(&h);
-                }
-                self.placed_zone.insert(h, (zone, target_vis));
+                st.soft_maximized = matches!(zone, SnapZone::Maximized);
+                st.placed_zone = Some((zone, target_vis));
                 if self.verbose {
                     println!(
                         "[ease] padded hwnd=0x{h:x} zone={zone:?} -> ({}, {}) {}x{}",
@@ -415,14 +478,14 @@ impl Engine {
                 if self.verbose {
                     println!("[ease] soft_move denied hwnd=0x{h:x} ({})", insp.info.exe_name);
                 }
-                self.elevated_skip.insert(h);
+                self.windows.entry(h).or_default().elevated_skip = true;
             }
         } else if insp.arranged && self.config.pad_snapped {
             // Custom-width Snap Assist split (e.g. 60/40): clear Windows' arranged flag in place
             // so DWM stops forcing sharp 0px corners.
             if window::soft_move(h, insp.visible_rect, false, true) {
-                self.cooldown.insert(h, Instant::now());
-                let _ = window::apply_dwm_style(h, Some(self.border_for(h)));
+                self.windows.entry(h).or_default().cooldown = Some(Instant::now());
+                let _ = window::apply_dwm_style(h, corner, Some(border));
                 if self.verbose {
                     println!(
                         "[ease] un-arranged custom snap hwnd=0x{h:x} ({})",
@@ -430,7 +493,7 @@ impl Engine {
                     );
                 }
             } else {
-                self.elevated_skip.insert(h);
+                self.windows.entry(h).or_default().elevated_skip = true;
             }
         }
     }
@@ -441,9 +504,10 @@ impl Engine {
             if !insp.info.maximized {
                 let tol = scale_px(14, insp.monitor.dpi);
                 if detect_snap(insp.visible_rect, insp.monitor.work_area, false, tol).is_none() {
-                    self.soft_maximized.remove(&h);
+                    let st = self.windows.entry(h).or_default();
+                    st.soft_maximized = false;
                     if !is_nearly_full(insp.visible_rect, insp.monitor.work_area) {
-                        self.pre_max_rect.insert(h, insp.visible_rect);
+                        st.pre_max_rect = Some(insp.visible_rect);
                     }
                 }
             }
@@ -468,27 +532,40 @@ impl Engine {
         let prev = self.active_hwnd;
         self.active_hwnd = next;
 
-        if prev != 0 && prev != next && self.modified.contains(&prev) && window::exists(prev) {
-            let _ = window::apply_dwm_style(prev, Some(self.inactive_border));
+        if prev != 0
+            && prev != next
+            && self.windows.get(&prev).is_some_and(|s| s.modified)
+            && window::exists(prev)
+        {
+            let (corner, border) = window::inspect(prev)
+                .map(|insp| {
+                    let (_, c, b) = self.style_for(&insp.info, prev);
+                    (c, b)
+                })
+                .unwrap_or((self.config.corner_style, self.inactive_border));
+            let _ = window::apply_dwm_style(prev, corner, Some(border));
         }
         // Always re-apply on the active window so apps that reset their DWM border/corners keep ours.
-        if next != 0 && !self.elevated_skip.contains(&next) && window::exists(next) {
-            if window::apply_dwm_style(next, Some(self.active_border)) {
-                self.modified.insert(next);
+        if next != 0
+            && !self.windows.get(&next).is_some_and(|s| s.elevated_skip)
+            && window::exists(next)
+        {
+            let (corner, border) = window::inspect(next)
+                .map(|insp| {
+                    let (_, c, b) = self.style_for(&insp.info, next);
+                    (c, b)
+                })
+                .unwrap_or((self.config.corner_style, self.active_border));
+            if window::apply_dwm_style(next, corner, Some(border)) {
+                self.windows.entry(next).or_default().modified = true;
             } else {
-                self.elevated_skip.insert(next);
+                self.windows.entry(next).or_default().elevated_skip = true;
             }
         }
     }
 
     fn forget(&mut self, h: isize) {
-        self.modified.remove(&h);
-        self.elevated_skip.remove(&h);
-        self.cooldown.remove(&h);
-        self.soft_maximized.remove(&h);
-        self.placed_zone.remove(&h);
-        self.pre_max_rect.remove(&h);
-        self.restored_edges.remove(&h);
+        self.windows.remove(&h);
         if self.dragging_hwnd == Some(h) {
             self.dragging_hwnd = None;
         }
@@ -498,18 +575,18 @@ impl Engine {
     }
 
     /// Re-pad windows that are still sitting in a zone Ease placed them in (e.g. after a
-    /// `config.toml` padding/gap change or a display / Smooth work-area change).
-    fn relayout_tracked(&mut self) {
+    /// `config.toml` padding/gap change or a display / Smooth work-area / power-resume change).
+    fn relayout_tracked(&mut self, from_env_change: bool) {
         if self.is_paused() || window::is_d3d_fullscreen() {
             return;
         }
         let tracked: Vec<(isize, SnapZone, IRect)> = self
-            .placed_zone
+            .windows
             .iter()
-            .map(|(&h, &(z, r))| (h, z, r))
+            .filter_map(|(&h, s)| s.placed_zone.map(|(z, r)| (h, z, r)))
             .collect();
         for (h, zone, prev_rect) in tracked {
-            if !window::exists(h) || self.elevated_skip.contains(&h) {
+            if !window::exists(h) || self.windows.get(&h).is_some_and(|s| s.elevated_skip) {
                 continue;
             }
             let Some(insp) = window::inspect(h) else {
@@ -518,9 +595,16 @@ impl Engine {
             if classify(&insp.info, &self.config) != Decision::Manage || insp.info.minimized {
                 continue;
             }
-            // Only re-pad if the user hasn't manually moved/resized the window since Ease placed it.
-            if needs_move(insp.visible_rect, prev_rect, 6) {
-                self.placed_zone.remove(&h);
+            let (rule, corner, border) = self.style_for(&insp.info, h);
+            if rule.mode != WindowMode::Manage {
+                continue;
+            }
+            // Only evict manually moved windows on config reload; during display / work-area /
+            // sleep-wake changes Windows shifts windows first, so keep them tracked and re-pad.
+            if !from_env_change && needs_move(insp.visible_rect, prev_rect, 6) {
+                if let Some(st) = self.windows.get_mut(&h) {
+                    st.placed_zone = None;
+                }
                 continue;
             }
             let enabled = match zone {
@@ -533,9 +617,10 @@ impl Engine {
             let target_vis = self.padded_rect_for(zone, insp.monitor.work_area, insp.monitor.dpi);
             if !target_vis.is_empty() && needs_move(insp.visible_rect, target_vis, 2) {
                 if window::soft_move(h, target_vis, insp.info.maximized, insp.arranged) {
-                    self.cooldown.insert(h, Instant::now());
-                    let _ = window::apply_dwm_style(h, Some(self.border_for(h)));
-                    self.placed_zone.insert(h, (zone, target_vis));
+                    let _ = window::apply_dwm_style(h, corner, Some(border));
+                    let st = self.windows.entry(h).or_default();
+                    st.cooldown = Some(Instant::now());
+                    st.placed_zone = Some((zone, target_vis));
                 }
             }
         }
@@ -555,13 +640,18 @@ impl Engine {
         self.active_border = a;
         self.inactive_border = i;
 
+        for st in self.windows.values_mut() {
+            st.elevated_skip = false;
+        }
+        self.prune_dead();
+
         // Restore DWM defaults on any previously managed window that is now excluded.
-        let existing: Vec<isize> = self.modified.iter().copied().collect();
+        let existing: Vec<isize> = self
+            .windows
+            .iter()
+            .filter_map(|(&h, s)| s.modified.then_some(h))
+            .collect();
         for h in existing {
-            if !window::exists(h) {
-                self.forget(h);
-                continue;
-            }
             if let Some(insp) = window::inspect(h) {
                 if classify(&insp.info, &self.config) != Decision::Manage {
                     window::restore_dwm_style(h);
@@ -570,7 +660,7 @@ impl Engine {
             }
         }
 
-        self.relayout_tracked();
+        self.relayout_tracked(false);
         self.sweep_all();
         if self.verbose {
             println!(
@@ -584,6 +674,7 @@ impl Engine {
         if self.is_paused() {
             return;
         }
+        self.prune_dead();
         self.active_hwnd = window::foreground();
         for h in window::enum_top_level() {
             self.process_window(h);
@@ -606,10 +697,20 @@ impl Engine {
                 self.system_accent.map(|c| c.hex())
             );
         }
-        let all: Vec<isize> = self.modified.iter().copied().collect();
+        let all: Vec<isize> = self
+            .windows
+            .iter()
+            .filter_map(|(&h, s)| s.modified.then_some(h))
+            .collect();
         for h in all {
             if window::exists(h) {
-                let _ = window::apply_dwm_style(h, Some(self.border_for(h)));
+                let (corner, border) = window::inspect(h)
+                    .map(|insp| {
+                        let (_, c, b) = self.style_for(&insp.info, h);
+                        (c, b)
+                    })
+                    .unwrap_or((self.config.corner_style, self.border_for(h)));
+                let _ = window::apply_dwm_style(h, corner, Some(border));
             }
         }
         ease_ui::settings::notify_refresh();
@@ -618,10 +719,15 @@ impl Engine {
     fn restore_all(&mut self) {
         unsafe {
             let _ = KillTimer(Some(self.msg_hwnd), SWEEP_TIMER_ID);
+            let _ = KillTimer(Some(self.msg_hwnd), RELAYOUT_TIMER_ID);
         }
-        let count = self.modified.len();
-        for h in self.modified.drain() {
-            window::restore_dwm_style(h);
+        let mut count = 0usize;
+        for (&h, st) in self.windows.iter_mut() {
+            if st.modified {
+                window::restore_dwm_style(h);
+                st.modified = false;
+                count += 1;
+            }
         }
         if self.verbose {
             println!("[ease] restored DWM attributes on {count} window(s)");
@@ -791,20 +897,34 @@ unsafe extern "system" fn wnd_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
             });
             LRESULT(0)
         }
-        WM_DISPLAYCHANGE => {
+        WM_TIMER if w.0 == RELAYOUT_TIMER_ID => {
             ENGINE.with_borrow_mut(|e| {
                 if let Some(e) = e {
-                    e.relayout_tracked();
-                    e.sweep_all();
+                    e.on_relayout_timer();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            ENGINE.with_borrow(|e| {
+                if let Some(e) = e {
+                    e.schedule_relayout();
                 }
             });
             LRESULT(0)
         }
         WM_SETTINGCHANGE if w.0 == SPI_SETWORKAREA.0 as usize => {
-            ENGINE.with_borrow_mut(|e| {
+            ENGINE.with_borrow(|e| {
                 if let Some(e) = e {
-                    e.relayout_tracked();
-                    e.sweep_all();
+                    e.schedule_relayout();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST if matches!(w.0, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) => {
+            ENGINE.with_borrow(|e| {
+                if let Some(e) = e {
+                    e.schedule_relayout();
                 }
             });
             LRESULT(0)

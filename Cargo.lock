@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ease"
-version = "0.2.0"
+version = "0.2.5"
 dependencies = [
  "ease-core",
  "ease-platform",
@@ -17,7 +17,7 @@ dependencies = [
 
 [[package]]
 name = "ease-core"
-version = "0.2.0"
+version = "0.2.5"
 dependencies = [
  "ease-shapes",
  "serde",
@@ -27,7 +27,7 @@ dependencies = [
 
 [[package]]
 name = "ease-platform"
-version = "0.2.0"
+version = "0.2.5"
 dependencies = [
  "ease-core",
  "ease-shapes",
@@ -36,14 +36,14 @@ dependencies = [
 
 [[package]]
 name = "ease-shapes"
-version = "0.2.0"
+version = "0.2.5"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "ease-ui"
-version = "0.2.0"
+version = "0.2.5"
 dependencies = [
  "ease-core",
  "ease-platform",

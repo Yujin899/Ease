@@ -7,7 +7,7 @@ use crate::controls::{g, ButtonKind, Spot, Ui};
 use crate::gfx::{Gfx, Layer};
 use crate::glass::{GlassPanel, GlidingFrame};
 use crate::{resolve_palette, save_config_atomic, HostBridge, UpdateInfo, UpdateStage};
-use ease_core::{BorderStyle, Config, UiTheme};
+use ease_core::{BorderStyle, Config, CornerStyle, UiTheme, WindowMode, DWM_COLOR_DEFAULT, DWM_COLOR_NONE};
 use ease_platform::{monitor, startup, window};
 use ease_shapes::{rect, rgb, Color, Palette, Rect};
 use std::cell::RefCell;
@@ -60,18 +60,18 @@ static SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
 pub enum Page {
     Layout,
     Borders,
-    Exclusions,
+    Apps,
     System,
 }
 
 impl Page {
-    const ALL: [Page; 4] = [Page::Layout, Page::Borders, Page::Exclusions, Page::System];
+    const ALL: [Page; 4] = [Page::Layout, Page::Borders, Page::Apps, Page::System];
 
     fn meta(self) -> (char, &'static str) {
         match self {
             Page::Layout => (g::LAYOUT, "Layout"),
             Page::Borders => (g::BRUSH, "Borders"),
-            Page::Exclusions => (g::SHIELD, "Exclusions"),
+            Page::Apps => (g::APPS, "Apps"),
             Page::System => (g::SETTINGS, "System"),
         }
     }
@@ -96,9 +96,11 @@ enum Action {
     ToggleSoftMax,
     TogglePadSnapped,
     BorderStyle(BorderStyle),
+    CornerStyle(CornerStyle),
+    ToggleHideInactiveBorder,
     ActiveColor(&'static str),
     InactiveColor(&'static str),
-    ToggleExclude(String),
+    SetAppMode(String, WindowMode),
     RefreshApps,
     TogglePause,
     ToggleAutostart,
@@ -412,7 +414,7 @@ impl SettingsState {
                 if self.page != p {
                     self.page = p;
                     self.scroll_y = 0.0;
-                    if p == Page::Exclusions {
+                    if p == Page::Apps {
                         self.running_apps = window::list_running_apps();
                     }
                     let _ = self.hover_glow.hide();
@@ -459,6 +461,20 @@ impl SettingsState {
                 self.paint();
                 self.persist_and_notify(true);
             }
+            Action::CornerStyle(cs) => {
+                self.config.corner_style = cs;
+                self.paint();
+                self.persist_and_notify(true);
+            }
+            Action::ToggleHideInactiveBorder => {
+                if self.config.inactive_border_color.eq_ignore_ascii_case("none") {
+                    self.config.inactive_border_color = "#2a2a2e".to_string();
+                } else {
+                    self.config.inactive_border_color = "none".to_string();
+                }
+                self.paint();
+                self.persist_and_notify(true);
+            }
             Action::ActiveColor(hex) => {
                 self.config.border_style = BorderStyle::Custom;
                 self.config.active_border_color = hex.to_string();
@@ -466,25 +482,16 @@ impl SettingsState {
                 self.persist_and_notify(true);
             }
             Action::InactiveColor(hex) => {
-                self.config.border_style = BorderStyle::Custom;
                 self.config.inactive_border_color = hex.to_string();
                 self.paint();
                 self.persist_and_notify(true);
             }
-            Action::ToggleExclude(exe) => {
-                let lower = exe.to_ascii_lowercase();
-                if let Some(pos) = self
-                    .config
-                    .exclude_exes
-                    .iter()
-                    .position(|x| x.eq_ignore_ascii_case(&lower))
-                {
-                    self.config.exclude_exes.remove(pos);
-                } else {
-                    self.config.exclude_exes.push(exe);
+            Action::SetAppMode(exe, mode) => {
+                if self.config.app_mode(&exe) != mode {
+                    self.config.set_app_mode(&exe, mode);
+                    self.paint();
+                    self.persist_and_notify(true);
                 }
-                self.paint();
-                self.persist_and_notify(true);
             }
             Action::RefreshApps => {
                 self.running_apps = window::list_running_apps();
@@ -794,11 +801,16 @@ fn draw_page(
                 let inner = preview_outer.inset(14.0, 14.0);
                 let cols = inner.columns(2, 10.0);
                 let win_bg = if c.dark { rgb(0x16171d) } else { rgb(0x23242c) };
+                let mock_r = match cfg.corner_style {
+                    CornerStyle::Round | CornerStyle::Default => 10.0,
+                    CornerStyle::RoundSmall => 5.0,
+                    CornerStyle::Square => 0.0,
+                };
 
                 // Active window mock
                 let wa = cols[0];
-                l.ui.p.fill(wa, 10.0, win_bg);
-                l.ui.p.stroke(wa, 10.0, 1.75, active_col);
+                l.ui.p.fill(wa, mock_r, win_bg);
+                l.ui.p.stroke(wa, mock_r, 1.75, active_col);
                 l.ui.p.circle(wa.x + 12.0, wa.y + 12.0, 3.0, rgb(0xff5f57));
                 l.ui.p.circle(wa.x + 22.0, wa.y + 12.0, 3.0, rgb(0xfebc2e));
                 l.ui.p.circle(wa.x + 32.0, wa.y + 12.0, 3.0, rgb(0x28c840));
@@ -819,8 +831,16 @@ fn draw_page(
 
                 // Inactive window mock
                 let wi = cols[1];
-                l.ui.p.fill(wi, 10.0, win_bg.alpha(0.82));
-                l.ui.p.stroke(wi, 10.0, 1.25, inactive_col);
+                l.ui.p.fill(wi, mock_r, win_bg.alpha(0.82));
+                let inactive_label = if i_cr == DWM_COLOR_NONE {
+                    "Hidden (none)".to_string()
+                } else if i_cr == DWM_COLOR_DEFAULT {
+                    l.ui.p.stroke(wi, mock_r, 1.25, Color::WHITE.alpha(0.28));
+                    "System default".to_string()
+                } else {
+                    l.ui.p.stroke(wi, mock_r, 1.25, inactive_col);
+                    inactive_col.hex()
+                };
                 l.ui.p.circle(wi.x + 12.0, wi.y + 12.0, 3.0, Color::WHITE.alpha(0.2));
                 l.ui.p.circle(wi.x + 22.0, wi.y + 12.0, 3.0, Color::WHITE.alpha(0.2));
                 l.ui.p.circle(wi.x + 32.0, wi.y + 12.0, 3.0, Color::WHITE.alpha(0.2));
@@ -832,13 +852,25 @@ fn draw_page(
                     Color::WHITE.alpha(0.60),
                 );
                 l.ui.text(
-                    &inactive_col.hex(),
+                    &inactive_label,
                     rect(wi.x + 12.0, wi.y + 52.0, wi.w - 24.0, 18.0),
                     11.5,
                     400,
                     Color::WHITE.alpha(0.40),
                 );
             }
+
+            l.section("Window Corners");
+            l.segments(
+                "Corner rounding",
+                "Native Windows 11 DWM corner preset",
+                &[
+                    ("Standard", cfg.corner_style == CornerStyle::Round, Action::CornerStyle(CornerStyle::Round)),
+                    ("Small", cfg.corner_style == CornerStyle::RoundSmall, Action::CornerStyle(CornerStyle::RoundSmall)),
+                    ("Square", cfg.corner_style == CornerStyle::Square, Action::CornerStyle(CornerStyle::Square)),
+                    ("System", cfg.corner_style == CornerStyle::Default, Action::CornerStyle(CornerStyle::Default)),
+                ],
+            );
 
             l.section("Border Style");
             l.segments(
@@ -850,6 +882,14 @@ fn draw_page(
                     ("Glass", cfg.border_style == BorderStyle::GlassRim, Action::BorderStyle(BorderStyle::GlassRim)),
                     ("Custom", cfg.border_style == BorderStyle::Custom, Action::BorderStyle(BorderStyle::Custom)),
                 ],
+            );
+
+            l.section("Inactive Window");
+            l.toggle(
+                "Hide inactive border",
+                "Only outline the focused window (Hyprland-style focus pop)",
+                cfg.inactive_border_color.eq_ignore_ascii_case("none"),
+                Action::ToggleHideInactiveBorder,
             );
 
             l.section("Custom Swatches");
@@ -869,8 +909,7 @@ fn draw_page(
                 let start_x = q.right() - (INACTIVE_SWATCHES.len() as f32 * 28.0) + 14.0;
                 for (i, hex) in INACTIVE_SWATCHES.iter().enumerate() {
                     if let Some(col) = Color::parse(hex) {
-                        let sel = cfg.border_style == BorderStyle::Custom
-                            && cfg.inactive_border_color.eq_ignore_ascii_case(hex);
+                        let sel = cfg.inactive_border_color.eq_ignore_ascii_case(hex);
                         l.ui.swatch(start_x + i as f32 * 28.0, q.cy(), 9.5, col, sel, Action::InactiveColor(hex));
                     }
                 }
@@ -878,11 +917,11 @@ fn draw_page(
             l.note("Need an exact hex colour? Edit active_border_color in config.toml—Ease reloads it automatically.");
         }
 
-        Page::Exclusions => {
+        Page::Apps => {
             l.section("Open Apps");
             l.button(
                 "Detected windows",
-                "Toggle an app on to skip Ease padding and custom borders",
+                "Set each app to Manage (pad + border), Float (border only), or Ignore",
                 "Refresh",
                 Some(g::REFRESH),
                 ButtonKind::Normal,
@@ -892,29 +931,40 @@ fn draw_page(
                 l.note("No manageable desktop apps detected right now.");
             } else {
                 for (exe, title) in apps {
-                    let excluded = cfg.exclude_exes.iter().any(|x| x.eq_ignore_ascii_case(exe));
-                    l.toggle(title, exe, excluded, Action::ToggleExclude(exe.clone()));
+                    let mode = cfg.app_mode(exe);
+                    l.segments(
+                        title,
+                        exe,
+                        &[
+                            ("Manage", mode == WindowMode::Manage, Action::SetAppMode(exe.clone(), WindowMode::Manage)),
+                            ("Float", mode == WindowMode::Float, Action::SetAppMode(exe.clone(), WindowMode::Float)),
+                            ("Ignore", mode == WindowMode::Ignore, Action::SetAppMode(exe.clone(), WindowMode::Ignore)),
+                        ],
+                    );
                 }
             }
 
-            let extra: Vec<&String> = cfg
-                .exclude_exes
+            let saved = cfg.saved_app_exes();
+            let extra: Vec<&String> = saved
                 .iter()
                 .filter(|ex| !apps.iter().any(|(a, _)| a.eq_ignore_ascii_case(ex)))
                 .collect();
             if !extra.is_empty() {
-                l.section("Saved Exclusions");
+                l.section("Saved App Rules");
                 for ex in extra {
-                    l.button(
+                    let mode = cfg.app_mode(ex);
+                    l.segments(
                         ex,
-                        "Excluded even when not currently open",
-                        "Remove",
-                        None,
-                        ButtonKind::Normal,
-                        Action::ToggleExclude(ex.clone()),
+                        "Saved rule — not currently open",
+                        &[
+                            ("Manage", mode == WindowMode::Manage, Action::SetAppMode(ex.clone(), WindowMode::Manage)),
+                            ("Float", mode == WindowMode::Float, Action::SetAppMode(ex.clone(), WindowMode::Float)),
+                            ("Ignore", mode == WindowMode::Ignore, Action::SetAppMode(ex.clone(), WindowMode::Ignore)),
+                        ],
                     );
                 }
             }
+            l.note("For per-app corner rounding or custom border colours, edit [[window_rules]] in config.toml.");
         }
 
         Page::System => {

@@ -7,7 +7,7 @@ use ease_shapes::{rect, rgb, Color, Palette, Rect};
 pub mod g {
     pub const LAYOUT: char = '\u{E8A9}';
     pub const BRUSH: char = '\u{E771}';
-    pub const SHIELD: char = '\u{EA18}';
+    pub const APPS: char = '\u{E71D}';
     pub const SETTINGS: char = '\u{E713}';
     pub const CLOSE: char = '\u{E711}';
     pub const FOLDER: char = '\u{E8B7}';

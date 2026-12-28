@@ -217,11 +217,13 @@ fn download_and_swap(rel: &Release, info: &Arc<Mutex<UpdateInfo>>) -> Result<(),
     if bytes.len() as u64 != rel.size {
         return Err("Downloaded file size did not match GitHub release.".into());
     }
-    if let Some(expected_sha) = &rel.sha256 {
-        let actual = web::sha256_hex(&bytes).ok_or_else(|| "SHA-256 verification unavailable.".to_string())?;
-        if actual != *expected_sha {
-            return Err("SHA-256 checksum mismatch — aborted for safety.".into());
-        }
+    let expected_sha = rel
+        .sha256
+        .as_deref()
+        .ok_or_else(|| "Release is missing a SHA-256 checksum — aborted for safety.".to_string())?;
+    let actual = web::sha256_hex(&bytes).ok_or_else(|| "SHA-256 verification unavailable.".to_string())?;
+    if actual != expected_sha {
+        return Err("SHA-256 checksum mismatch — aborted for safety.".into());
     }
 
     let exe = current_exe();

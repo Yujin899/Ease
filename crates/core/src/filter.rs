@@ -1,7 +1,7 @@
 //! Window eligibility filtering. Ensures Ease never touches Smooth, system shells,
 //! overlays, dialogs, or fullscreen games/videos.
 
-use crate::config::Config;
+use crate::config::{Config, CornerStyle, WindowMode, WindowRule};
 use ease_shapes::IRect;
 
 /// Pure snapshot of a window's properties used for filtering decisions.
@@ -10,6 +10,7 @@ pub struct WindowInfo {
     /// Executable filename or full path. Normalized to lowercase basename during checks.
     pub exe_name: String,
     pub class_name: String,
+    pub title: String,
     pub visible: bool,
     pub cloaked: bool,
     pub minimized: bool,
@@ -82,6 +83,81 @@ pub fn is_fullscreen_window(info: &WindowInfo) -> bool {
     !q.is_empty() && r.left <= q.left && r.top <= q.top && r.right >= q.right && r.bottom >= q.bottom
 }
 
+/// Effective per-window behavior and visual overrides after merging `config` defaults,
+/// legacy exclusions, and the first matching `[[window_rules]]` entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedRule {
+    pub mode: WindowMode,
+    pub corner_style: CornerStyle,
+    pub active_border_color: Option<String>,
+    pub inactive_border_color: Option<String>,
+}
+
+fn rule_matches(rule: &WindowRule, exe: &str, info: &WindowInfo) -> bool {
+    let has_matcher = rule.exe.is_some() || rule.class.is_some() || rule.title_contains.is_some();
+    if !has_matcher {
+        return false;
+    }
+    if let Some(ref want_exe) = rule.exe {
+        if !exe_basename(want_exe).eq_ignore_ascii_case(exe) {
+            return false;
+        }
+    }
+    if let Some(ref want_class) = rule.class {
+        if want_class != &info.class_name {
+            return false;
+        }
+    }
+    if let Some(ref needle) = rule.title_contains {
+        if needle.is_empty()
+            || !info
+                .title
+                .to_ascii_lowercase()
+                .contains(&needle.to_ascii_lowercase())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Resolve the effective rule for a window. Legacy `exclude_exes` / `exclude_classes` are
+/// checked first as implicit `mode = "ignore"` rules; otherwise the first matching entry in
+/// `config.window_rules` wins.
+pub fn resolve_rule(info: &WindowInfo, config: &Config) -> ResolvedRule {
+    let exe = exe_basename(&info.exe_name).to_ascii_lowercase();
+    let legacy_excluded = config
+        .exclude_exes
+        .iter()
+        .any(|e| exe_basename(e).eq_ignore_ascii_case(&exe))
+        || config.exclude_classes.iter().any(|c| c == &info.class_name);
+
+    if legacy_excluded {
+        return ResolvedRule {
+            mode: WindowMode::Ignore,
+            corner_style: config.corner_style,
+            active_border_color: None,
+            inactive_border_color: None,
+        };
+    }
+
+    if let Some(rule) = config.window_rules.iter().find(|r| rule_matches(r, &exe, info)) {
+        return ResolvedRule {
+            mode: rule.mode.unwrap_or(WindowMode::Manage),
+            corner_style: rule.corner_style.unwrap_or(config.corner_style),
+            active_border_color: rule.active_border_color.clone(),
+            inactive_border_color: rule.inactive_border_color.clone(),
+        };
+    }
+
+    ResolvedRule {
+        mode: WindowMode::Manage,
+        corner_style: config.corner_style,
+        active_border_color: None,
+        inactive_border_color: None,
+    }
+}
+
 /// Decide whether Ease should manage (pad / round / border) this window.
 pub fn classify(info: &WindowInfo, config: &Config) -> Decision {
     let exe = exe_basename(&info.exe_name).to_ascii_lowercase();
@@ -117,12 +193,7 @@ pub fn classify(info: &WindowInfo, config: &Config) -> Decision {
         return Decision::Ignore(IgnoreReason::NotResizable);
     }
 
-    if config
-        .exclude_exes
-        .iter()
-        .any(|e| exe_basename(e).eq_ignore_ascii_case(&exe))
-        || config.exclude_classes.iter().any(|c| c == &info.class_name)
-    {
+    if resolve_rule(info, config).mode == WindowMode::Ignore {
         return Decision::Ignore(IgnoreReason::UserExcluded);
     }
 
@@ -138,6 +209,7 @@ mod tests {
         WindowInfo {
             exe_name: r"C:\Program Files\Brave\brave.exe".to_string(),
             class_name: "Chrome_WidgetWin_1".to_string(),
+            title: "GitHub - Brave".to_string(),
             visible: true,
             cloaked: false,
             minimized: false,
@@ -243,5 +315,48 @@ mod tests {
         let mut fixed = normal_window();
         fixed.has_thickframe = false;
         assert_eq!(classify(&fixed, &cfg), Decision::Ignore(IgnoreReason::NotResizable));
+    }
+
+    #[test]
+    fn resolves_window_rules_with_precedence_and_matchers() {
+        let mut cfg = Config::default();
+        // Empty rule must be ignored.
+        cfg.window_rules.push(WindowRule::default());
+        // Combined AND rule matches only when all specified fields match.
+        cfg.window_rules.push(WindowRule {
+            exe: Some("brave.exe".to_string()),
+            class: Some("Chrome_WidgetWin_1".to_string()),
+            title_contains: Some("github".to_string()),
+            mode: Some(WindowMode::Float),
+            corner_style: Some(CornerStyle::RoundSmall),
+            active_border_color: Some("#ff00aa".to_string()),
+            inactive_border_color: Some("#222222".to_string()),
+        });
+        // Later rule for same exe should not win if earlier rule matched.
+        cfg.window_rules.push(WindowRule {
+            exe: Some("brave.exe".to_string()),
+            mode: Some(WindowMode::Ignore),
+            ..Default::default()
+        });
+
+        let gh = normal_window();
+        let r = resolve_rule(&gh, &cfg);
+        assert_eq!(r.mode, WindowMode::Float);
+        assert_eq!(r.corner_style, CornerStyle::RoundSmall);
+        assert_eq!(r.active_border_color.as_deref(), Some("#ff00aa"));
+        assert_eq!(r.inactive_border_color.as_deref(), Some("#222222"));
+        // Float mode is still classified as Manage (borders/rounding applied, layout skipped).
+        assert_eq!(classify(&gh, &cfg), Decision::Manage);
+
+        // Non-matching title skips first rule and hits second (Ignore).
+        let mut other = normal_window();
+        other.title = "Docs".to_string();
+        assert_eq!(resolve_rule(&other, &cfg).mode, WindowMode::Ignore);
+        assert_eq!(classify(&other, &cfg), Decision::Ignore(IgnoreReason::UserExcluded));
+
+        // Legacy exclude_exes takes precedence over window_rules.
+        cfg.exclude_exes.push("brave.exe".to_string());
+        assert_eq!(resolve_rule(&gh, &cfg).mode, WindowMode::Ignore);
+        assert_eq!(classify(&gh, &cfg), Decision::Ignore(IgnoreReason::UserExcluded));
     }
 }
